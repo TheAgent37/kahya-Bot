@@ -1,0 +1,241 @@
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Optional
+
+from discord.ext import commands
+
+from actions import ACTIONS, NO_MENTIONS, ActionError
+from checks import admin_only, is_admin
+from scope import (
+    channel_allowed,
+    clip_lines,
+    describe_scope,
+    extract_flags,
+    matches_filter,
+    parse_filter,
+)
+
+logger = logging.getLogger("bot.triggers")
+
+MATCH_TYPES = ("contains", "word", "exact", "starts", "regex")
+COOLDOWN = 5.0          # seconds, per trigger per channel
+MAX_PATTERN = 100
+MAX_SCAN = 500          # only the first N characters of a message are matched
+MAX_PER_GUILD = 50
+
+
+def _compile(match_type: str, pattern: str) -> re.Pattern | None:
+    if match_type == "regex":
+        return re.compile(pattern, re.IGNORECASE)
+    if match_type == "word":
+        return re.compile(r"(?<!\w)" + re.escape(pattern) + r"(?!\w)", re.IGNORECASE)
+    return None
+
+
+@dataclass(slots=True)
+class Trigger:
+    id: int
+    guild_id: int
+    match_type: str
+    pattern: str
+    action_type: str
+    payload: str
+    regex: re.Pattern | None = None
+    required_roles: list[int] = field(default_factory=list)
+    channel_ids: list[int] = field(default_factory=list)
+
+    def matches(self, content: str) -> bool:
+        text = content[:MAX_SCAN]
+        if self.regex is not None:
+            return self.regex.search(text) is not None
+        text, pat = text.casefold(), self.pattern.casefold()
+        if self.match_type == "exact":
+            return text.strip() == pat
+        if self.match_type == "starts":
+            return text.startswith(pat)
+        return pat in text
+
+
+class Triggers(commands.Cog):
+    """Auto-responses fired by message content (no prefix needed).
+
+    Triggers always belong to the server they were added in.
+    """
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self._cache: dict[int, list[Trigger]] = {}
+        self._last_fired: dict[tuple[int, int], float] = {}
+
+    # -------------------------------------------------------------- lifecycle
+    async def cog_load(self) -> None:
+        rows = await self.bot.pool.fetch(
+            "SELECT id, guild_id, match_type, pattern, action_type, payload, "
+            "required_roles, channel_ids FROM dynamic_triggers ORDER BY id"
+        )
+        for row in rows:
+            try:
+                trig = Trigger(**dict(row), regex=_compile(row["match_type"], row["pattern"]))
+            except re.error:
+                logger.warning("Skipped trigger %s (invalid regex)", row["id"])
+                continue
+            self._cache.setdefault(trig.guild_id, []).append(trig)
+        logger.info("Loaded %d triggers", sum(len(v) for v in self._cache.values()))
+
+    # --------------------------------------------------------------- listener
+    @commands.Cog.listener()
+    async def on_message(self, message) -> None:
+        if message.author.bot or message.guild is None or not message.content:
+            return
+        triggers = self._cache.get(message.guild.id)  # only this server's triggers
+        if not triggers:
+            return
+        ctx = await self.bot.get_context(message)
+        if ctx.valid:  # it's a real command, don't also trigger
+            return
+
+        for trig in triggers:
+            if not trig.matches(message.content):
+                continue
+            if not channel_allowed(message.channel, trig.channel_ids):
+                continue
+            if trig.required_roles and not any(
+                r.id in trig.required_roles for r in message.author.roles
+            ):
+                continue
+            now = time.monotonic()
+            key = (trig.id, message.channel.id)
+            if now - self._last_fired.get(key, 0.0) < COOLDOWN:
+                return
+            if len(self._last_fired) > 2000:
+                self._last_fired.clear()
+            self._last_fired[key] = now
+
+            action = ACTIONS.get(trig.action_type)
+            if action is None:
+                return
+            try:
+                await action.run(message, trig.payload)
+            except ActionError as exc:
+                await message.channel.send(str(exc), allowed_mentions=NO_MENTIONS)
+            except Exception:
+                logger.exception("Trigger %s failed", trig.id)
+                await self.bot.write_log("ERROR", f"trigger:{trig.id}", message.author.id)
+                return
+            await self.bot.write_log("INFO", f"trigger:{trig.id}", message.author.id)
+            return  # first match wins
+
+    # --------------------------------------------------------------- commands
+    @commands.group(name="trigger", invoke_without_command=True)
+    async def trigger_group(self, ctx: commands.Context) -> None:
+        """Manage message triggers."""
+        p = ctx.clean_prefix
+        await ctx.send(
+            f"Usage: `{p}trigger add <match> <pattern> <action> [--role @Role] [--channel #chan] <args>` | "
+            f"`{p}trigger remove <id>` | `{p}trigger list [server/role/channel id]`\n"
+            f"Match types: {', '.join(f'`{m}`' for m in MATCH_TYPES)}. "
+            f'Quote patterns with spaces: `{p}trigger add word "good morning" reply Hi {{user}}!`\n'
+            f"Actions and restrictions: see `{p}command actions`. Triggers only work in the server they were added in."
+        )
+
+    @trigger_group.command(name="add")
+    @admin_only(guild_only=True)
+    async def add(
+        self, ctx: commands.Context, match: str, pattern: str, action: str, *, args: str
+    ) -> None:
+        """Add a trigger: trigger add <match> <pattern> <action> [--role ..] [--channel ..] <args>"""
+        match = match.lower()
+        if match not in MATCH_TYPES:
+            await ctx.send("Match type must be one of: " + ", ".join(f"`{m}`" for m in MATCH_TYPES))
+            return
+        pattern = pattern.strip()
+        if not pattern or len(pattern) > MAX_PATTERN:
+            await ctx.send(f"Pattern must be 1-{MAX_PATTERN} characters.")
+            return
+        try:
+            regex = _compile(match, pattern)
+        except re.error as exc:
+            await ctx.send(f"Invalid regex: {exc}", allowed_mentions=NO_MENTIONS)
+            return
+        action_obj = ACTIONS.get(action.lower())
+        if action_obj is None:
+            await ctx.send(
+                f"Unknown action `{action}`. Available: " + ", ".join(f"`{n}`" for n in ACTIONS)
+            )
+            return
+        if len(self._cache.get(ctx.guild.id, [])) >= MAX_PER_GUILD:
+            await ctx.send(f"This server already has {MAX_PER_GUILD} triggers.")
+            return
+        try:
+            scope, args = await extract_flags(ctx, args)
+            payload = await action_obj.parse(ctx, args)
+        except ActionError as exc:
+            await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
+            return
+
+        trig_id = await self.bot.pool.fetchval(
+            """
+            INSERT INTO dynamic_triggers
+                (guild_id, match_type, pattern, action_type, payload, created_by,
+                 required_roles, channel_ids)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
+            """,
+            ctx.guild.id, match, pattern, action_obj.name, payload, ctx.author.id,
+            scope.role_ids, scope.channel_ids,
+        )
+        self._cache.setdefault(ctx.guild.id, []).append(
+            Trigger(
+                trig_id, ctx.guild.id, match, pattern, action_obj.name, payload,
+                regex, scope.role_ids, scope.channel_ids,
+            )
+        )
+        extra = f" ({scope.summary()})" if scope.summary() else ""
+        await ctx.send(f"Trigger `#{trig_id}` added{extra}.")
+
+    @trigger_group.command(name="remove")
+    @admin_only()
+    async def remove(self, ctx: commands.Context, trigger_id: int) -> None:
+        """Remove a trigger by id (admins can remove triggers of any server)."""
+        guild_id = await self.bot.pool.fetchval(
+            "DELETE FROM dynamic_triggers WHERE id = $1 RETURNING guild_id", trigger_id
+        )
+        if guild_id is None:
+            await ctx.send(f"No trigger `#{trigger_id}`.")
+            return
+        self._cache[guild_id] = [t for t in self._cache.get(guild_id, []) if t.id != trigger_id]
+        await ctx.send(f"Trigger `#{trigger_id}` removed.")
+
+    @trigger_group.command(name="list")
+    async def list_(self, ctx: commands.Context, target: Optional[str] = None) -> None:
+        """List triggers, optionally only those using a server/role/channel ID."""
+        try:
+            filter_id = parse_filter(target)
+        except ActionError as exc:
+            await ctx.send(str(exc))
+            return
+
+        admin = await is_admin(ctx)
+        lines = []
+        for gid, trigs in sorted(self._cache.items()):
+            # Non-admins only see the triggers of the server they're in.
+            if not admin and (ctx.guild is None or gid != ctx.guild.id):
+                continue
+            for t in trigs:
+                if filter_id is not None and not matches_filter(
+                    filter_id, gid, t.required_roles, t.channel_ids
+                ):
+                    continue
+                scope_txt = describe_scope(gid, t.required_roles, t.channel_ids)
+                lines.append(
+                    f"`#{t.id}` {t.match_type} `{t.pattern}` -> {t.action_type} - {scope_txt}"
+                )
+        if not lines:
+            await ctx.send("No triggers found.")
+            return
+        await ctx.send(clip_lines(lines, "Triggers:"), allowed_mentions=NO_MENTIONS)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Triggers(bot))

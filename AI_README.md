@@ -1,0 +1,157 @@
+# Discord Bot - Technical Documentation
+
+## Project Structure Overview
+
+This is a Python-based Discord bot built with `discord.py` that supports dynamic command creation and automatic message response triggers. The project uses PostgreSQL for data persistence.
+
+### Core Files and Directories
+
+```
+.
+├── bot.py                  # Main bot application and setup
+├── schema.sql              # Database schema definitions  
+├── actions.py              # Action types for commands/triggers
+├── checks.py               # Authorization and access control
+├── errors.py               # Custom exceptions
+├── scope.py                # Scope and restriction handling
+├── cogs/                   # Discord command extensions
+│   ├── admin.py           # Admin management
+│   ├── dynamic.py         # Dynamic custom commands
+│   ├── triggers.py        # Message trigger system
+│   └── utils.py           # Utility functions
+├── Dockerfile              # Container configuration
+├── docker-compose.yml      # Deployment orchestration
+├── .env.example            # Environment variable template
+└── requirements.txt       # Python dependencies
+```
+
+## Core Architecture
+
+### Bot Class (bot.py)
+
+The main `Bot` class extends `discord.ext.commands.Bot` and:
+- Initializes with Discord intents
+- Manages database connection via asyncpg
+- Sets up extensions/cogs on start
+- Handles logging for commands and errors
+- Implements graceful shutdown
+
+### Cog System
+
+1. **Admin Cog**: Manages bot administrators through the `bot_admins` table
+2. **Dynamic Commands Cog**: 
+   - Stores commands in `dynamic_commands` table
+   - Supports multiple action types via factory pattern
+   - Implements scope checking for role/channel/server restrictions
+3. **Triggers Cog**:
+   - Manages auto-responses in `dynamic_triggers` table  
+   - Implements message content matching with various patterns (contains, word, exact, etc.)
+   - Includes cooldown system to prevent spam
+
+## Database Schema (schema.sql)
+
+### Tables
+
+1. **dynamic_commands**
+   - name: TEXT PRIMARY KEY
+   - reply_text: TEXT NOT NULL
+   - action_type: TEXT DEFAULT 'reply'  
+   - required_roles: BIGINT[] DEFAULT '{}'
+   - guild_id: BIGINT (NULL = global)
+   - channel_ids: BIGINT[] DEFAULT '{}'
+
+2. **dynamic_triggers**
+   - id: BIGSERIAL PRIMARY KEY
+   - guild_id: BIGINT NOT NULL
+   - match_type: TEXT NOT NULL
+   - pattern: TEXT NOT NULL
+   - action_type: TEXT NOT NULL
+   - payload: TEXT NOT NULL
+   - created_by: BIGINT
+   - created_at: TIMESTAMPTZ DEFAULT now()
+   - required_roles: BIGINT[] DEFAULT '{}'
+   - channel_ids: BIGINT[] DEFAULT '{}'  
+
+3. **bot_logs**
+   - id: BIGSERIAL PRIMARY KEY
+   - level: TEXT NOT NULL
+   - command: TEXT
+   - user_id: BIGINT
+   - timestamp: TIMESTAMPTZ DEFAULT now()
+
+4. **bot_admins** 
+   - user_id: BIGINT PRIMARY KEY
+   - added_by: BIGINT
+   - added_at: TIMESTAMPTZ DEFAULT now()
+
+## Action System (actions.py)
+
+Actions define what happens when commands or triggers are executed:
+
+- **ReplyAction**: Send a message to channel
+- **EmbedAction**: Create and send an embed message  
+- **DmAction**: Send a direct message to user
+- **ReactAction**: Add reactions to triggering message
+- **RandomAction**: Choose random option from list
+- **RoleAction**: Toggle a role for the user (with permission checks)
+
+## Authorization System (checks.py)
+
+- `is_admin()`: Checks if user is bot owner or in admin table  
+- `admin_only()`: Decorator that requires admin privileges
+- Custom exceptions: `NotAuthorized`, `OutOfScope`
+
+## Scope Management (scope.py)
+
+Handles restrictions on where and who can use commands/triggers:
+
+- Role permissions
+- Channel restrictions  
+- Server-specific limitations
+- Flag parsing from command arguments:
+  - `--role @Role` 
+  - `--channel #chan`
+  - `--server`
+
+## Key Technical Details
+
+### Command Registration
+- Commands are dynamically registered at runtime from database entries
+- Uses discord.py command framework with custom checks
+- Implements scope validation during command execution  
+
+### Trigger Matching
+- Supports multiple pattern matching types:
+  - contains, word, exact, starts, regex
+- Content scanning limited to first 500 characters
+- Per-trigger per-channel cooldown (5 seconds)
+- Maximum 50 triggers per server
+
+### Security
+- Role permission validation for sensitive actions
+- Escaping of user input in messages  
+- Prevention of dangerous role assignments
+- Rate limiting on trigger execution
+
+## Environment Setup
+
+### Required Variables (.env)
+- `DISCORD_TOKEN`: Discord bot token
+- Database connection parameters: host, port, user, password, database name 
+- Optional proxy settings for Discord API calls
+- Owner IDs for multi-owner setups  
+- Command prefix configuration
+
+### Deployment
+- Containerized with Docker (Python 3.13 Alpine)
+- Runs as non-root `botuser` account
+- Uses PostgreSQL connection pooling with configurable limits
+- External network dependency on existing Postgres container
+
+## Extension Points
+
+The bot is designed to be extensible:
+1. Add new actions by extending the Action base class
+2. Create new commands via the command system  
+3. Modify scope handling in scope.py
+4. Enhance logging in bot.py

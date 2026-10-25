@@ -1,0 +1,372 @@
+"""Offline test: real discord.py + real cogs, fake Discord objects and an in-memory fake pool.
+
+Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
+    python tests/test_offline.py
+It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
+"""
+import asyncio, os, sys, traceback
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, MagicMock
+
+OWNER, ADMIN, USER, MODU, STRANGER = (900000000000000000 + i for i in (1, 2, 3, 4, 5))
+G_A, G_B = 111111111111111111, 222222222222222222
+CH_A1, CH_A2, CH_B1, THREAD_A1, CAT_A = 333333333333333331, 333333333333333332, 444444444444444441, 333333333333333399, 555555555555555551
+R_MOD, R_VIP = 666666666666666661, 666666666666666662
+
+os.environ.update(POSTGRES_PASSWORD="x", BOT_PREFIX="!", OWNER_IDS=str(OWNER))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import discord
+from discord.ext import commands
+import bot as botmod
+
+OUT = []          # everything the bot "sent": (channel_id, content, kwargs)
+RESULTS = []
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"   <-- {detail}"))
+
+# ----------------------------------------------------------------- fakes
+class FakeChannel(discord.abc.GuildChannel):
+    def __init__(self, id, guild, parent_id=None, category_id=None):
+        self.id, self.guild, self.parent_id, self.category_id = id, guild, parent_id, category_id
+        self.can_manage = True; self.purge = AsyncMock(return_value=list(range(6)))
+    def permissions_for(self, m): return NS(manage_messages=self.can_manage, read_message_history=True)
+    async def send(self, content=None, **kw):
+        OUT.append((self.id, content, kw)); return NS()
+
+class FakeDM:
+    id = 1; guild = None
+    async def send(self, content=None, **kw):
+        OUT.append((self.id, content, kw)); return NS()
+
+class FakeGuild:
+    def __init__(self, id, name):
+        self.id, self.name = id, name
+        self.me = NS(id=999, display_name="bot", top_role=NS())
+        self._roles = {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP")} if id == G_A else {}
+        self._channels = {}
+    def get_role(self, i): return self._roles.get(i)
+    def get_channel(self, i): return self._channels.get(i)
+    get_channel_or_thread = get_channel
+
+class FakeMember:
+    def __init__(self, id, roles=()):
+        self.id, self.bot, self.display_name = id, False, f"user{id % 100}"
+        self.roles = [NS(id=r) for r in roles]; self.mention = f"<@{id}>"
+        self.send = AsyncMock()
+    def __str__(self): return self.display_name
+
+class FakeMessage:
+    _n = 0
+    def __init__(self, content, author, channel):
+        FakeMessage._n += 1
+        self.id, self.content, self.author, self.channel = FakeMessage._n, content, author, channel
+        self.guild = channel.guild; self._state = MagicMock(); self.mentions = []; self.attachments = []
+        self.add_reaction = AsyncMock(); self.remove_reaction = AsyncMock()
+
+class FakePool:
+    def __init__(self):
+        self.cmds, self.trigs, self.admins, self.logs, self._tid = {}, {}, {}, [], 0
+    @staticmethod
+    def _n(s): return " ".join(s.split())
+    async def execute(self, sql, *a):
+        s = self._n(sql)
+        if s.startswith("INSERT INTO bot_logs"): self.logs.append(a); return "INSERT 0 1"
+        if s.startswith("INSERT INTO dynamic_commands"):
+            n, act, txt, roles, gid, ch = a
+            self.cmds[n] = dict(name=n, action_type=act, reply_text=txt, required_roles=list(roles), guild_id=gid, channel_ids=list(ch))
+            return "INSERT 0 1"
+        if s.startswith("DELETE FROM dynamic_commands"): return "DELETE 1" if self.cmds.pop(a[0], None) else "DELETE 0"
+        if s.startswith("INSERT INTO bot_admins"):
+            if a[0] in self.admins: return "INSERT 0 0"
+            self.admins[a[0]] = a[1]; return "INSERT 0 1"
+        if s.startswith("DELETE FROM bot_admins"):
+            return "DELETE 1" if self.admins.pop(a[0], 0) != 0 else "DELETE 0"
+        raise AssertionError("unhandled execute: " + s)
+    async def fetch(self, sql, *a):
+        s = self._n(sql)
+        if s.startswith("SELECT user_id FROM bot_admins"): return [dict(user_id=u) for u in self.admins]
+        if s.startswith("SELECT name, guild_id, required_roles, channel_ids FROM dynamic_commands"): return list(self.cmds.values())
+        if s.startswith("SELECT name, action_type, guild_id, required_roles, channel_ids FROM dynamic_commands"):
+            return sorted(self.cmds.values(), key=lambda r: r["name"])
+        if s.startswith("SELECT id, guild_id, match_type, pattern, action_type, payload, required_roles, channel_ids FROM dynamic_triggers"):
+            return [self.trigs[i] for i in sorted(self.trigs)]
+        raise AssertionError("unhandled fetch: " + s)
+    async def fetchrow(self, sql, *a):
+        s = self._n(sql)
+        if s.startswith("SELECT action_type, reply_text FROM dynamic_commands WHERE name"):
+            return self.cmds.get(a[0])
+        raise AssertionError("unhandled fetchrow: " + s)
+    async def fetchval(self, sql, *a):
+        s = self._n(sql)
+        if s.startswith("INSERT INTO dynamic_triggers"):
+            self._tid += 1
+            g, m, p, act, pay, by, roles, ch = a
+            self.trigs[self._tid] = dict(id=self._tid, guild_id=g, match_type=m, pattern=p, action_type=act, payload=pay, required_roles=list(roles), channel_ids=list(ch))
+            return self._tid
+        if s.startswith("DELETE FROM dynamic_triggers WHERE id"):
+            r = self.trigs.pop(a[0], None); return r["guild_id"] if r else None
+        raise AssertionError("unhandled fetchval: " + s)
+
+async def _ctx_send(self, content=None, **kw):
+    return await self.channel.send(content, **kw)
+commands.Context.send = _ctx_send
+
+# ----------------------------------------------------------------- harness
+async def make_bot():
+    bot = botmod.Bot()
+    await bot._async_setup_hook()  # binds bot.loop like login() would
+    bot.pool = FakePool()
+    bot._connection.user = NS(id=999, name="bot", display_name="bot", mention="<@999>")
+    bot.get_user = lambda uid: NS(id=uid, bot=False, __str__=None) if False else type("U", (), {"id": uid, "bot": False, "__str__": lambda s: f"u{uid % 100}"})()
+    type(bot).latency = property(lambda s: 0.0421)
+    for ext in botmod.EXTENSIONS:
+        await bot.load_extension(ext)
+    return bot
+
+async def say(bot, content, author, channel):
+    msg = FakeMessage(content, author, channel)
+    ctx = await bot.get_context(msg)
+    o0, l0 = len(OUT), len(bot.pool.logs)
+    await bot.invoke(ctx)
+    await asyncio.sleep(0.05)
+    outs = [(c if c is not None else kw.get("embed")) for _, c, kw in OUT[o0:]]
+    return outs, bot.pool.logs[l0:]
+
+async def chat(bot, content, author, channel):
+    """Plain (non-command) message, goes through on_message listeners."""
+    o0, l0 = len(OUT), len(bot.pool.logs)
+    bot.dispatch("message", FakeMessage(content, author, channel))
+    await asyncio.sleep(0.08)
+    return [(c if c is not None else kw.get("embed")) for _, c, kw in OUT[o0:]], bot.pool.logs[l0:]
+
+async def main():
+    bot = await make_bot()
+    gA, gB = FakeGuild(G_A, "Alpha"), FakeGuild(G_B, "Beta")
+    a1, a2, thread = FakeChannel(CH_A1, gA, category_id=CAT_A), FakeChannel(CH_A2, gA), FakeChannel(THREAD_A1, gA, parent_id=CH_A1, category_id=CAT_A)
+    b1 = FakeChannel(CH_B1, gB)
+    gA._channels = {CH_A1: a1, CH_A2: a2, THREAD_A1: thread}
+    dm = FakeDM()
+    owner, admin, user, modu, stranger = (FakeMember(i) for i in (OWNER, ADMIN, USER, MODU, STRANGER))
+    modu.roles = [NS(id=R_MOD)]
+
+    # -- loading
+    names = {c.name for c in bot.commands}
+    check("extensions load, built-ins registered", {"admin", "command", "trigger", "ping", "botinfo", "clear"} <= names, names)
+    check("prefix comes from BOT_PREFIX", bot.command_prefix == "!")
+
+    # -- built-ins
+    out, logs = await say(bot, "!ping", user, a1)
+    check("!ping replies with latency", out and "42 ms" in out[0], out)
+    check("on_command logged INFO row", logs and logs[0] == ("INFO", "ping", USER), logs)
+    out, _ = await say(bot, "!botinfo", user, a1)
+    check("!botinfo sends an embed with uptime+memory", out and isinstance(out[0], discord.Embed) and {f.name for f in out[0].fields} >= {"Uptime", "Memory"}, out)
+
+    # -- access control on management commands
+    out, logs = await say(bot, "!command add x reply hi", stranger, a1)
+    check("stranger: management command ignored silently", out == [], out)
+    check("stranger: attempt logged as WARNING", any(l[0] == "WARNING" and l[1] == "command add" for l in logs), logs)
+    print("     (log rows for that attempt:", [l[0] for l in logs], ")")
+    out, _ = await say(bot, "!clear 5", stranger, a1)
+    check("stranger: !clear ignored silently", out == [], out)
+    out, _ = await say(bot, "!clear 5", stranger, dm)
+    check("stranger: !clear in DM also silent", out == [], out)
+    out, _ = await say(bot, "!command list", stranger, a1)
+    check("stranger can use !command list", out and "No custom commands" in out[0], out)
+
+    # -- admin management
+    out, _ = await say(bot, f"!admin add <@{ADMIN}>", owner, a1)
+    check("owner: !admin add works", out and "added as admin" in out[0] and ADMIN in bot.pool.admins, out)
+    out, _ = await say(bot, f"!admin add <@{ADMIN}>", owner, a1)
+    check("owner: duplicate add reported", out and "already" in out[0], out)
+    out, _ = await say(bot, f"!admin add <@{STRANGER}>", admin, a1)
+    check("DB admin cannot add admins (owner only)", out and "Only the bot owner" in out[0] and STRANGER not in bot.pool.admins, out)
+    out, _ = await say(bot, f"!admin add <@{STRANGER}>", stranger, a1)
+    check("stranger cannot add admins (silent)", out == [] and STRANGER not in bot.pool.admins, out)
+    out, _ = await say(bot, "!admin list", admin, a1)
+    check("DB admin can list admins", out and str(ADMIN) in out[0], out)
+    out, _ = await say(bot, "!admin list", stranger, a1)
+    check("stranger cannot list admins", out == [], out)
+    out, _ = await say(bot, "!clear 5", admin, dm)
+    check("admin: !clear in DM -> server-only message", out and "only be used in a server" in out[0], out)
+    a1.can_manage = False
+    out, _ = await say(bot, "!clear 5", admin, a1)
+    check("admin: !clear without bot perms -> message", out and "missing permissions" in out[0], out)
+    a1.can_manage = True
+    out, _ = await say(bot, "!clear 5", admin, a1)
+    check("admin: !clear purges amount+1 and confirms", a1.purge.await_args.kwargs == {"limit": 6} and out and "Deleted 5" in out[0], (a1.purge.await_args, out))
+    out, _ = await say(bot, "!clear 500", admin, a1)
+    check("!clear rejects amount > 100", out and "Usage" in out[0] or out and "100" in out[0], out)
+
+    # -- dynamic commands: basic actions
+    out, _ = await say(bot, "!command add hello reply Hi {user} from {server}!", admin, a1)
+    check("admin: !command add reply", out and "saved (reply)" in out[0] and "hello" in bot.pool.cmds, out)
+    out, _ = await say(bot, "!hello", stranger, a2)
+    check("anyone can run dynamic cmd; placeholders rendered", out == [f"Hi <@{STRANGER}> from Alpha!"], out)
+    check("allowed_mentions disabled on reply", OUT[-1][2].get("allowed_mentions") is not None and not OUT[-1][2]["allowed_mentions"].everyone)
+    out, _ = await say(bot, "!command add ping reply nope", admin, a1)
+    check("cannot shadow built-in", out and "conflicts" in out[0], out)
+    out, _ = await say(bot, "!command add Bad!Name reply x", admin, a1)
+    check("invalid name rejected", out and "Names must be" in out[0], out)
+    out, _ = await say(bot, "!command add foo", admin, a1)
+    check("missing args -> usage hint", out and out[0].startswith("Usage: `!command add"), out)
+    out, _ = await say(bot, "!command add foo bogus text", admin, a1)
+    check("unknown action rejected", out and "Unknown action" in out[0], out)
+    out, _ = await say(bot, "!command add coin random Heads | Tails", admin, a1)
+    out, _ = await say(bot, "!coin", user, a1)
+    check("random action picks an option", out and out[0] in ("Heads", "Tails"), out)
+    out, _ = await say(bot, "!command add rules embed Rules | No spam {username}", admin, a1)
+    out, _ = await say(bot, "!rules", user, a1)
+    check("embed action", out and isinstance(out[0], discord.Embed) and out[0].title == "Rules" and "user3" in out[0].description, out)
+    out, _ = await say(bot, "!command add yes react ✅ 👍", admin, a1)
+    check("react action validated+saved", out and "saved (react)" in out[0], out)
+    msg_react = FakeMessage("!yes", user, a1); ctx = await bot.get_context(msg_react); await bot.invoke(ctx); await asyncio.sleep(0.02)
+    check("react action reacts", [c.args[0] for c in msg_react.add_reaction.call_args_list] == ["✅", "👍"])
+    out, _ = await say(bot, "!command add dmme dm secret for {username}", admin, a1)
+    await say(bot, "!dmme", user, a1)
+    check("dm action DMs the invoker", user.send.await_count == 1 and "user3" in user.send.call_args.args[0])
+    out, _ = await say(bot, "!command actions", user, a1)
+    check("!command actions lists everything", out and all(k in out[0] for k in ("reply", "embed", "dm", "react", "random", "role", "--server")), out)
+
+    # -- scoped commands
+    out, _ = await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
+    row = bot.pool.cmds.get("vault", {})
+    check("scoped add stores guild+roles+channels", row.get("guild_id") == G_A and row.get("required_roles") == [R_MOD] and row.get("channel_ids") == [CH_A1] and row.get("reply_text") == "top secret", row)
+    check("scoped add message mentions lock", out and "server-locked" in out[0] and "1 role" in out[0] and "1 channel" in out[0], out)
+    out, _ = await say(bot, "!vault", modu, a1)
+    check("vault: right guild+channel+role -> works", out == ["top secret"], out)
+    out, _ = await say(bot, "!vault", modu, thread)
+    check("vault: thread under allowed channel -> works", out == ["top secret"], out)
+    out, _ = await say(bot, "!vault", user, a1)
+    check("vault: missing role -> message", out and "allowed to use" in out[0], out)
+    out, _ = await say(bot, "!vault", modu, a2)
+    check("vault: wrong channel -> silent", out == [], out)
+    out, _ = await say(bot, "!vault", modu, b1)
+    check("vault: other server -> silent", out == [], out)
+    out, _ = await say(bot, "!vault", modu, dm)
+    check("vault: DM -> silent", out == [], out)
+
+    out, _ = await say(bot, '!command add vipzone reply --role "Mod Team" --role <@&%d> vip stuff' % R_VIP, admin, a2)
+    check("quoted role name resolves, 2 roles", bot.pool.cmds["vipzone"]["required_roles"] == [R_MOD, R_VIP], bot.pool.cmds.get("vipzone"))
+    out, _ = await say(bot, "!command add onlyhere reply --server 12345 digits stay in text", admin, a1)
+    check("--server pins guild; numeric payload preserved", bot.pool.cmds["onlyhere"]["guild_id"] == G_A and bot.pool.cmds["onlyhere"]["reply_text"] == "12345 digits stay in text", bot.pool.cmds.get("onlyhere"))
+    out, _ = await say(bot, "!onlyhere", user, a2)
+    check("--server cmd works anywhere in its server", out == ["12345 digits stay in text"], out)
+    out, _ = await say(bot, "!onlyhere", user, b1)
+    check("--server cmd silent in other server", out == [], out)
+    out, _ = await say(bot, "!command add nofilter reply --role", admin, a1)
+    check("dangling --role gives usage error", out and "Usage" in out[0], out)
+    out, _ = await say(bot, "!command add badrole reply --role <@&777777777777777777> hi", admin, a1)
+    check("unknown role rejected", out and "couldn't find the role" in out[0], out)
+    out, _ = await say(bot, "!command add badchan reply --channel <#777777777777777777> hi", admin, a1)
+    check("unknown channel rejected", out and "couldn't find the channel" in out[0], out)
+    await say(bot, "!command add vault reply public now", admin, a1)
+    check("re-add without flags clears restrictions", bot.pool.cmds["vault"]["guild_id"] is None and not bot.pool.cmds["vault"]["required_roles"])
+    out, _ = await say(bot, "!vault", stranger, b1)
+    check("cleared command is global again", out == ["public now"], out)
+    await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
+
+    # -- command list visibility + filters
+    out, _ = await say(bot, "!command list", admin, a1)
+    check("admin list shows everything incl. scope", out and all(n in out[0] for n in ("!hello", "!vault", "!vipzone", "!onlyhere")) and f"server {G_A}" in out[0], out)
+    out, _ = await say(bot, "!command list", user, b1)
+    check("non-admin in other server: only global cmds", out and "!hello" in out[0] and "!vault" not in out[0] and "!onlyhere" not in out[0], out)
+    out, _ = await say(bot, "!command list", user, dm)
+    check("non-admin in DM: only global cmds", out and "!hello" in out[0] and "!vault" not in out[0], out)
+    out, _ = await say(bot, f"!command list {R_VIP}", admin, a1)
+    check("filter by role id", out and "!vipzone" in out[0] and "!vault" not in out[0] and "!hello" not in out[0], out)
+    out, _ = await say(bot, f"!command list <#{CH_A1}>", admin, a1)
+    check("filter by channel mention", out and "!vault" in out[0] and "!vipzone" not in out[0], out)
+    out, _ = await say(bot, f"!command list {G_A}", admin, a1)
+    check("filter by guild id", out and all(n in out[0] for n in ("!vault", "!onlyhere", "!vipzone")) and "!hello" not in out[0], out)
+    out, _ = await say(bot, "!command list banana", admin, a1)
+    check("bad filter -> helpful message", out and "ID" in out[0], out)
+    out, _ = await say(bot, "!command list 123456789012345678", admin, a1)
+    check("filter with no hits", out and "No custom commands" in out[0], out)
+
+    # -- remove
+    out, _ = await say(bot, "!command remove hello", admin, a1)
+    check("remove deletes + unregisters", out and "removed" in out[0] and bot.get_command("hello") is None)
+    out, _ = await say(bot, "!hello", user, a1)
+    check("removed command no longer exists", out == [], out)
+    out, _ = await say(bot, "!command remove hello", admin, a1)
+    check("remove unknown reports", out and "No custom command" in out[0], out)
+
+    # -- triggers
+    out, _ = await say(bot, '!trigger add word "good morning" reply Morning {user}!', admin, a1)
+    check("trigger add (quoted pattern)", out and "#1" in out[0], out)
+    out, _ = await chat(bot, "well Good Morning everyone", user, a1)
+    check("word trigger fires, case-insensitive", out == [f"Morning <@{USER}>!"], out)
+    out, lg = await chat(bot, "good morning again", user, a1)
+    check("cooldown suppresses repeat in same channel", out == [], out)
+    out, lg = await chat(bot, "goodmorning", user, a2)
+    check("word trigger needs whole words", out == [], out)
+    out, lg = await chat(bot, "good morning", user, a2)
+    check("fires in another channel (own cooldown) + logs trigger:1", out and any(l[1] == "trigger:1" for l in lg), (out, lg))
+    out, _ = await chat(bot, "good morning", user, b1)
+    check("trigger does not fire in other server", out == [], out)
+    out, _ = await chat(bot, "!ping good morning", user, a1)
+    check("real commands don't also fire triggers", len(out) == 1 and "Pong" in out[0], out)
+    bot.get_cog("Triggers")._last_fired.clear()
+
+    out, _ = await say(bot, f"!trigger add contains secret react --role <@&{R_MOD}> --channel <#{CH_A1}> 🔒", admin, a1)
+    check("scoped trigger saved", out and "#2" in out[0] and "server-locked" in out[0], out)
+    msgs = {}
+    for label, who, chan in (("ok", modu, a1), ("norole", user, a1), ("wrongchan", modu, a2), ("thread", modu, thread)):
+        m = FakeMessage("the secret word", who, chan); bot.dispatch("message", m); await asyncio.sleep(0.05); msgs[label] = m.add_reaction.await_count
+    check("scoped trigger: role+channel enforced (thread ok)", msgs == {"ok": 1, "norole": 0, "wrongchan": 0, "thread": 1}, msgs)
+
+    out, _ = await say(bot, '!trigger add regex "^(hi|hey)$" random Hello | Howdy', admin, b1)
+    out, _ = await say(bot, '!trigger add regex "([" reply x', admin, a1)
+    check("invalid regex rejected", out and "Invalid regex" in out[0], out)
+    out, _ = await say(bot, "!trigger add bogus hi reply x", admin, a1)
+    check("invalid match type rejected", out and "Match type" in out[0], out)
+    out, _ = await say(bot, "!trigger add word hi reply x", stranger, a1)
+    check("stranger cannot add triggers", out == [], out)
+
+    out, _ = await say(bot, "!trigger list", admin, a1)
+    check("admin trigger list shows all servers", out and "#1" in out[0] and "#2" in out[0] and "#3" in out[0], out)
+    out, _ = await say(bot, "!trigger list", user, a1)
+    check("non-admin sees only this server's triggers", out and "#1" in out[0] and "#3" not in out[0], out)
+    out, _ = await say(bot, "!trigger list", user, dm)
+    check("non-admin in DM sees none", out and "No triggers" in out[0], out)
+    out, _ = await say(bot, f"!trigger list {R_MOD}", admin, a1)
+    check("trigger list filter by role", out and "#2" in out[0] and "#1" not in out[0], out)
+    out, _ = await say(bot, f"!trigger list {G_B}", admin, a1)
+    check("trigger list filter by guild", out and "#3" in out[0] and "#1" not in out[0], out)
+    out, _ = await say(bot, f"!trigger list {CH_A1}", admin, a1)
+    check("trigger list filter by channel", out and "#2" in out[0] and "#3" not in out[0], out)
+    out, _ = await say(bot, "!trigger remove 3", admin, a1)
+    check("admin removes trigger of another server", out and "removed" in out[0] and 3 not in bot.pool.trigs, out)
+    out, _ = await say(bot, "!trigger remove 99", admin, a1)
+    check("remove unknown trigger", out and "No trigger" in out[0], out)
+    out, _ = await say(bot, "!trigger", user, a1)
+    check("!trigger usage text uses prefix", out and "`!trigger add" in out[0], out)
+
+    # -- persistence across restart
+    bot2 = await make_bot(); bot2.pool = bot.pool
+    for ext in list(bot2.extensions): await bot2.reload_extension(ext)
+    check("restart: dynamic commands re-registered", bot2.get_command("vault") is not None and bot2.get_command("coin") is not None)
+    out, _ = await say(bot2, "!vault", modu, a2)
+    check("restart: scope restored (wrong channel silent)", out == [], out)
+    out, _ = await say(bot2, "!vault", modu, a1)
+    check("restart: scope restored (allowed)", out == ["top secret"], out)
+    bot2.get_cog("Triggers")._last_fired.clear()
+    m = FakeMessage("the secret word", modu, a1); bot2.dispatch("message", m); await asyncio.sleep(0.05)
+    check("restart: triggers reloaded with scope", m.add_reaction.await_count == 1)
+    m = FakeMessage("the secret word", user, a1); bot2.dispatch("message", m); await asyncio.sleep(0.05)
+    check("restart: trigger role lock still enforced", m.add_reaction.await_count == 0)
+    check("restart: admins reloaded", ADMIN in bot2.get_cog("Admin")._admin_ids)
+
+    # -- DB admin lifecycle
+    out, _ = await say(bot, f"!admin remove <@{ADMIN}>", owner, a1)
+    check("owner removes admin", out and "removed" in out[0] and ADMIN not in bot.pool.admins, out)
+    out, _ = await say(bot, "!command add late reply x", admin, a1)
+    check("removed admin loses access immediately", out == [], out)
+
+    fails = [n for n, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
+    if fails: print("FAILED:", *fails, sep="\n  ")
+
+asyncio.run(main())

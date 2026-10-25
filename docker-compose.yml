@@ -1,0 +1,16 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    networks:
+      - default   # internet access (Discord)
+      - dbnet     # existing Postgres container
+
+networks:
+  dbnet:
+    external: true
+    name: ${DB_NETWORK:?set DB_NETWORK in .env}
