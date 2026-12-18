@@ -14,7 +14,7 @@ RUN pip install -q -r requirements.txt
 
 COPY . .
 
-RUN adduser -D -H botuser && chown -R botuser /app
+RUN mkdir -p /data && adduser -D -H botuser && chown -R botuser /app /data
 USER botuser
 
 CMD ["python", "bot.py"]
