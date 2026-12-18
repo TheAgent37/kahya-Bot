@@ -1,0 +1,12 @@
+# Local environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# SQLite / local databases
+*.db
+*.db-wal
+*.db-shm

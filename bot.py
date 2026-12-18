@@ -1,14 +1,13 @@
 import asyncio
 import logging
 import os
-import pathlib
 from datetime import datetime, timezone
 
-import asyncpg
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from db import Database, create_database
 from errors import NotAuthorized, OutOfScope
 
 load_dotenv()
@@ -19,7 +18,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("bot")
 
-BASE_DIR = pathlib.Path(__file__).parent
 EXTENSIONS = ("cogs.admin", "cogs.dynamic", "cogs.triggers", "cogs.utils")
 
 PREFIX = os.getenv("BOT_PREFIX", "").strip() or "!"
@@ -39,7 +37,7 @@ USER_ERRORS = (
 
 
 class Bot(commands.Bot):
-    pool: asyncpg.Pool
+    db: Database
 
     def __init__(self) -> None:
         intents = discord.Intents.default()
@@ -52,43 +50,23 @@ class Bot(commands.Bot):
         )
         self.start_time = datetime.now(timezone.utc)
 
-    # ------------------------------------------------------------------ setup
-    async def _create_pool(self) -> asyncpg.Pool:
-        kwargs = dict(
-            host=os.getenv("DB_HOST", "db"),
-            port=int(os.getenv("DB_PORT", "5432")),
-            user=os.getenv("POSTGRES_USER", "botuser"),
-            password=os.environ["POSTGRES_PASSWORD"],
-            database=os.getenv("POSTGRES_DB", "botdb"),
-            min_size=1,
-            max_size=int(os.getenv("DB_POOL_MAX", "2")),
-        )
-        for attempt in range(1, 11):
-            try:
-                return await asyncpg.create_pool(**kwargs)
-            except (OSError, asyncpg.PostgresError) as exc:
-                logger.warning("DB connect attempt %d/10 failed: %s", attempt, exc)
-                await asyncio.sleep(3)
-        raise RuntimeError("Could not connect to PostgreSQL")
-
     async def setup_hook(self) -> None:
-        self.pool = await self._create_pool()
-        async with self.pool.acquire() as conn:
-            await conn.execute((BASE_DIR / "schema.sql").read_text())
+        self.db = await create_database()
+        await self.db.apply_schema()
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             logger.info("Loaded extension %s", ext)
 
     async def close(self) -> None:
         await super().close()
-        pool = getattr(self, "pool", None)
-        if pool is not None:
-            await pool.close()
+        db = getattr(self, "db", None)
+        if db is not None:
+            await db.close()
 
     # ---------------------------------------------------------------- logging
     async def write_log(self, level: str, command: str | None, user_id: int | None) -> None:
         try:
-            await self.pool.execute(
+            await self.db.execute(
                 "INSERT INTO bot_logs (level, command, user_id) VALUES ($1, $2, $3)",
                 level,
                 command,

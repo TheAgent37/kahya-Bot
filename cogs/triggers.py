@@ -71,7 +71,7 @@ class Triggers(commands.Cog):
 
     # -------------------------------------------------------------- lifecycle
     async def cog_load(self) -> None:
-        rows = await self.bot.pool.fetch(
+        rows = await self.bot.db.fetch(
             "SELECT id, guild_id, match_type, pattern, action_type, payload, "
             "required_roles, channel_ids FROM dynamic_triggers ORDER BY id"
         )
@@ -175,7 +175,7 @@ class Triggers(commands.Cog):
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
             return
 
-        trig_id = await self.bot.pool.fetchval(
+        trig_id = await self.bot.db.fetchval(
             """
             INSERT INTO dynamic_triggers
                 (guild_id, match_type, pattern, action_type, payload, created_by,
@@ -198,7 +198,7 @@ class Triggers(commands.Cog):
     @admin_only()
     async def remove(self, ctx: commands.Context, trigger_id: int) -> None:
         """Remove a trigger by id (admins can remove triggers of any server)."""
-        guild_id = await self.bot.pool.fetchval(
+        guild_id = await self.bot.db.fetchval(
             "DELETE FROM dynamic_triggers WHERE id = $1 RETURNING guild_id", trigger_id
         )
         if guild_id is None:

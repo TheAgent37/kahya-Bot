@@ -1,0 +1,350 @@
+"""End-to-end test: real bot cogs + real SQLite database file.
+
+Run from the project folder:
+    python tests/test_sqlite_e2e.py
+
+Discord objects are fakes (no network), but every database query goes through
+db.SQLiteDatabase and schema_sqlite.sql, so SQL and persistence are exercised.
+"""
+import asyncio
+import os
+import pathlib
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, MagicMock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+OUT = []
+RESULTS = []
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"   <-- {detail}"))
+
+
+OWNER, ADMIN, USER, MODU = (
+    100000000000000001,
+    100000000000000002,
+    100000000000000003,
+    100000000000000004,
+)
+G_A, G_B = 200000000000000001, 200000000000000002
+CH_A1, CH_A2, THREAD_A1, CH_B1 = (
+    300000000000000001,
+    300000000000000002,
+    300000000000000003,
+    300000000000000004,
+)
+R_MOD, R_VIP = 400000000000000001, 400000000000000002
+
+os.environ.update(
+    DB_TYPE="sqlite", BOT_PREFIX="!", OWNER_IDS=str(OWNER), POSTGRES_PASSWORD="x"
+)
+
+import discord  # noqa: E402
+from discord.ext import commands  # noqa: E402
+import bot as botmod  # noqa: E402
+from db import create_database  # noqa: E402
+
+
+class FakeChannel(discord.abc.GuildChannel):
+    def __init__(self, id, guild, parent_id=None, category_id=None):
+        self.id, self.guild, self.parent_id, self.category_id = (
+            id,
+            guild,
+            parent_id,
+            category_id,
+        )
+        self.can_manage = True
+        self.purge = AsyncMock(return_value=list(range(6)))
+
+    def permissions_for(self, member):
+        return NS(manage_messages=self.can_manage, read_message_history=True)
+
+    async def send(self, content=None, **kw):
+        OUT.append((self.id, content, kw))
+        return NS()
+
+
+class FakeGuild:
+    def __init__(self, id, name):
+        self.id, self.name = id, name
+        self.me = NS(id=999, display_name="bot", top_role=NS())
+        self._roles = (
+            {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP")}
+            if id == G_A
+            else {}
+        )
+        self._channels = {}
+
+    def get_role(self, i):
+        return self._roles.get(i)
+
+    def get_channel(self, i):
+        return self._channels.get(i)
+
+    get_channel_or_thread = get_channel
+
+
+class FakeMember:
+    def __init__(self, id, roles=()):
+        self.id, self.bot, self.display_name = id, False, f"user{id}"
+        self.roles = [NS(id=r) for r in roles]
+        self.mention = f"<@{id}>"
+        self.send = AsyncMock()
+
+    def __str__(self):
+        return self.display_name
+
+
+class FakeMessage:
+    _n = 0
+
+    def __init__(self, content, author, channel):
+        FakeMessage._n += 1
+        self.id = FakeMessage._n
+        self.content, self.author, self.channel = content, author, channel
+        self.guild = channel.guild
+        self._state = MagicMock()
+        self.mentions = []
+        self.attachments = []
+        self.add_reaction = AsyncMock()
+        self.remove_reaction = AsyncMock()
+
+
+async def _ctx_send(self, content=None, **kw):
+    return await self.channel.send(content, **kw)
+
+
+commands.Context.send = _ctx_send
+
+
+async def make_bot(path):
+    os.environ["DB_TYPE"] = "sqlite"
+    os.environ["SQLITE_PATH"] = str(path)
+    bot = botmod.Bot()
+    await bot._async_setup_hook()
+    bot.db = await create_database()
+    await bot.db.apply_schema()
+    bot._connection.user = NS(id=999, name="bot", display_name="bot", mention="<@999>")
+    bot.get_user = lambda uid: NS(id=uid, bot=False)
+    type(bot).latency = property(lambda self: 0.0421)
+    for ext in botmod.EXTENSIONS:
+        await bot.load_extension(ext)
+    return bot
+
+
+async def say(bot, content, author, channel):
+    message = FakeMessage(content, author, channel)
+    ctx = await bot.get_context(message)
+    start = len(OUT)
+    await bot.invoke(ctx)
+    await asyncio.sleep(0.05)
+    return [c if c is not None else kw.get("embed") for _, c, kw in OUT[start:]]
+
+
+async def chat(bot, content, author, channel):
+    start = len(OUT)
+    bot.dispatch("message", FakeMessage(content, author, channel))
+    await asyncio.sleep(0.08)
+    return [c if c is not None else kw.get("embed") for _, c, kw in OUT[start:]]
+
+
+async def main():
+    with tempfile.TemporaryDirectory() as td:
+        path = pathlib.Path(td) / "bot.db"
+        bot = await make_bot(path)
+
+        gA, gB = FakeGuild(G_A, "Alpha"), FakeGuild(G_B, "Beta")
+        a1 = FakeChannel(CH_A1, gA)
+        a2 = FakeChannel(CH_A2, gA)
+        thread = FakeChannel(THREAD_A1, gA, parent_id=CH_A1)
+        b1 = FakeChannel(CH_B1, gB)
+        gA._channels = {CH_A1: a1, CH_A2: a2, THREAD_A1: thread}
+        gB._channels = {CH_B1: b1}
+        owner = FakeMember(OWNER)
+        admin = FakeMember(ADMIN)
+        user = FakeMember(USER)
+        mod = FakeMember(MODU, roles=(R_MOD,))
+
+        # -- startup and admin
+        names = {c.name for c in bot.commands}
+        check(
+            "extensions load, built-ins registered",
+            {"admin", "command", "trigger", "ping", "botinfo", "clear"} <= names,
+            names,
+        )
+        out = await say(bot, f"!admin add <@{ADMIN}>", owner, a1)
+        check("owner adds admin", out and "added as admin" in out[0], out)
+        rows = await bot.db.fetch("SELECT user_id FROM bot_admins")
+        check("admin stored in sqlite", rows == [{"user_id": ADMIN}], rows)
+
+        # -- dynamic commands
+        out = await say(bot, "!command add hello reply Hi {user} from {server}!", admin, a1)
+        check("admin adds dynamic command", out and "saved (reply)" in out[0], out)
+        row = await bot.db.fetchrow(
+            "SELECT action_type, reply_text, required_roles, guild_id, channel_ids "
+            "FROM dynamic_commands WHERE name = $1",
+            "hello",
+        )
+        check(
+            "dynamic command stored in sqlite",
+            row
+            == {
+                "action_type": "reply",
+                "reply_text": "Hi {user} from {server}!",
+                "required_roles": [],
+                "guild_id": None,
+                "channel_ids": [],
+            },
+            row,
+        )
+        out = await say(bot, "!hello", user, a2)
+        check("dynamic command runs from sqlite", out == [f"Hi <@{USER}> from Alpha!"], out)
+
+        out = await say(bot, "!command add ping reply nope", admin, a1)
+        check("built-in shadow rejected", out and "conflicts" in out[0], out)
+
+        # -- scoped command
+        out = await say(
+            bot,
+            f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret",
+            admin,
+            a1,
+        )
+        row = await bot.db.fetchrow(
+            "SELECT required_roles, guild_id, channel_ids FROM dynamic_commands WHERE name = $1",
+            "vault",
+        )
+        check(
+            "scoped command stores guild/roles/channels",
+            row == {"required_roles": [R_MOD], "guild_id": G_A, "channel_ids": [CH_A1]},
+            row,
+        )
+        out = await say(bot, "!vault", mod, a1)
+        check("scoped command works in scope", out == ["top secret"], out)
+        out = await say(bot, "!vault", mod, thread)
+        check("scoped command works in thread", out == ["top secret"], out)
+        out = await say(bot, "!vault", mod, a2)
+        check("scoped command silent in other channel", out == [], out)
+        out = await say(bot, "!vault", mod, b1)
+        check("scoped command silent in other server", out == [], out)
+        out = await say(bot, "!vault", user, a1)
+        check("scoped command tells user about missing role", out and "role" in out[0], out)
+
+        # unauthorized attempt stays silent and is logged
+        out = await say(bot, "!command add nope reply x", user, a1)
+        check("stranger management attempt is silent", out == [], out)
+        log = await bot.db.fetchrow(
+            "SELECT level, command, user_id FROM bot_logs ORDER BY id DESC LIMIT 1"
+        )
+        check(
+            "unauthorized attempt logged as WARNING",
+            log == {"level": "WARNING", "command": "command add", "user_id": USER},
+            log,
+        )
+
+        # -- triggers
+        out = await say(bot, '!trigger add word "good morning" reply Morning {user}!', admin, a1)
+        check("trigger add works against sqlite", out and "#1" in out[0], out)
+        trig = await bot.db.fetchrow(
+            "SELECT match_type, pattern, action_type, payload, required_roles, channel_ids "
+            "FROM dynamic_triggers WHERE id = $1",
+            1,
+        )
+        check(
+            "trigger stored in sqlite",
+            trig
+            == {
+                "match_type": "word",
+                "pattern": "good morning",
+                "action_type": "reply",
+                "payload": "Morning {user}!",
+                "required_roles": [],
+                "channel_ids": [],
+            },
+            trig,
+        )
+        out = await chat(bot, "well Good Morning everyone", user, a1)
+        check("word trigger fires", out == [f"Morning <@{USER}>!"], out)
+        out = await chat(bot, "good morning again", user, a1)
+        check("trigger cooldown suppresses repeat", out == [], out)
+        out = await chat(bot, "good morning", user, a2)
+        check("trigger fires in another channel", out == [f"Morning <@{USER}>!"], out)
+        out = await chat(bot, "good morning", user, b1)
+        check("trigger does not fire in other server", out == [], out)
+        out = await chat(bot, "!ping good morning", user, a1)
+        check("real commands don't fire triggers", len(out) == 1 and "Pong" in out[0], out)
+
+        bot.get_cog("Triggers")._last_fired.clear()
+        out = await say(
+            bot,
+            f"!trigger add contains secret react --role <@&{R_MOD}> --channel <#{CH_A1}> 🔒",
+            admin,
+            a1,
+        )
+        check("scoped trigger saved", out and "#2" in out[0] and "server-locked" in out[0], out)
+        mod_msg = FakeMessage("the secret word", mod, a1)
+        user_msg = FakeMessage("the secret word", user, a1)
+        bot.dispatch("message", mod_msg)
+        bot.dispatch("message", user_msg)
+        await asyncio.sleep(0.1)
+        check(
+            "scoped trigger enforces role from sqlite",
+            mod_msg.add_reaction.await_count == 1 and user_msg.add_reaction.await_count == 0,
+            (mod_msg.add_reaction.await_count, user_msg.add_reaction.await_count),
+        )
+
+        # -- clear
+        out = await say(bot, "!clear 5", admin, a1)
+        check(
+            "clear works and purges amount+1",
+            a1.purge.await_args.kwargs == {"limit": 6} and out and "Deleted 5" in out[0],
+            (a1.purge.await_args, out),
+        )
+
+        # -- persistence across restart
+        await bot.db.close()
+        bot2 = await make_bot(path)
+        check(
+            "restart: dynamic commands reloaded from sqlite",
+            bot2.get_command("hello") is not None and bot2.get_command("vault") is not None,
+        )
+        out = await say(bot2, "!vault", mod, a1)
+        check("restart: scoped command works", out == ["top secret"], out)
+        out = await say(bot2, "!vault", mod, a2)
+        check("restart: scope still enforced", out == [], out)
+        check(
+            "restart: admins reloaded",
+            ADMIN in bot2.get_cog("Admin")._admin_ids,
+        )
+        bot2.get_cog("Triggers")._last_fired.clear()
+        m = FakeMessage("the secret word", mod, a1)
+        bot2.dispatch("message", m)
+        await asyncio.sleep(0.08)
+        check("restart: trigger reloaded with scope", m.add_reaction.await_count == 1)
+        m2 = FakeMessage("the secret word", user, a1)
+        bot2.dispatch("message", m2)
+        await asyncio.sleep(0.08)
+        check("restart: trigger role lock still enforced", m2.add_reaction.await_count == 0)
+
+        rows = await bot2.db.fetch("SELECT name FROM dynamic_commands ORDER BY name")
+        check(
+            "restart: rows persisted",
+            rows == [{"name": "hello"}, {"name": "vault"}],
+            rows,
+        )
+        await bot2.db.close()
+
+    fails = [n for n, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
+    if fails:
+        print("FAILED:", *fails, sep="\n  ")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

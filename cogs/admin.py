@@ -16,7 +16,7 @@ class Admin(commands.Cog):
         self._admin_ids: set[int] = set()
 
     async def cog_load(self) -> None:
-        rows = await self.bot.pool.fetch("SELECT user_id FROM bot_admins")
+        rows = await self.bot.db.fetch("SELECT user_id FROM bot_admins")
         self._admin_ids = {r["user_id"] for r in rows}
         logger.info("Loaded %d bot admins", len(self._admin_ids))
 
@@ -38,12 +38,12 @@ class Admin(commands.Cog):
         if user.bot:
             await ctx.send("Bots can't be admins.")
             return
-        result = await self.bot.pool.execute(
+        result = await self.bot.db.execute(
             "INSERT INTO bot_admins (user_id, added_by) VALUES ($1, $2) ON CONFLICT DO NOTHING",
             user.id,
             ctx.author.id,
         )
-        if result.endswith(" 0"):
+        if result == 0:
             await ctx.send(f"{user} is already an admin.", allowed_mentions=discord.AllowedMentions.none())
             return
         self._admin_ids.add(user.id)
@@ -53,9 +53,9 @@ class Admin(commands.Cog):
     @admin_only(owner_only=True)
     async def remove(self, ctx: commands.Context, user: discord.User) -> None:
         """Revoke a user's access (owner only)."""
-        result = await self.bot.pool.execute("DELETE FROM bot_admins WHERE user_id = $1", user.id)
+        result = await self.bot.db.execute("DELETE FROM bot_admins WHERE user_id = $1", user.id)
         self._admin_ids.discard(user.id)
-        if result.endswith(" 0"):
+        if result == 0:
             await ctx.send(f"{user} wasn't an admin.", allowed_mentions=discord.AllowedMentions.none())
         else:
             await ctx.send(f"{user} removed from admins.", allowed_mentions=discord.AllowedMentions.none())

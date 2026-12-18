@@ -39,7 +39,7 @@ class Dynamic(commands.Cog):
 
     # -------------------------------------------------------------- lifecycle
     async def cog_load(self) -> None:
-        rows = await self.bot.pool.fetch(
+        rows = await self.bot.db.fetch(
             "SELECT name, guild_id, required_roles, channel_ids FROM dynamic_commands"
         )
         for row in rows:
@@ -58,10 +58,10 @@ class Dynamic(commands.Cog):
         return name in self._registered or self.bot.get_command(name) is None
 
     def _make_callback(self, name: str):
-        pool = self.bot.pool
+        db = self.bot.db
 
         async def callback(ctx: commands.Context) -> None:
-            row = await pool.fetchrow(
+            row = await db.fetchrow(
                 "SELECT action_type, reply_text FROM dynamic_commands WHERE name = $1", name
             )
             if row is None:
@@ -155,7 +155,7 @@ class Dynamic(commands.Cog):
             return
 
         guild_id = ctx.guild.id if scope.guild_bound else None
-        await self.bot.pool.execute(
+        await self.bot.db.execute(
             """
             INSERT INTO dynamic_commands
                 (name, action_type, reply_text, required_roles, guild_id, channel_ids)
@@ -183,11 +183,11 @@ class Dynamic(commands.Cog):
     async def remove(self, ctx: commands.Context, name: str) -> None:
         """Remove a custom command."""
         name = name.lower().lstrip("!")
-        result = await self.bot.pool.execute(
+        result = await self.bot.db.execute(
             "DELETE FROM dynamic_commands WHERE name = $1", name
         )
         self._unregister(name)
-        if result.endswith(" 0"):
+        if result == 0:
             await ctx.send(f"No custom command named `{ctx.clean_prefix}{name}`.")
         else:
             await ctx.send(f"Command `{ctx.clean_prefix}{name}` removed.")
@@ -201,7 +201,7 @@ class Dynamic(commands.Cog):
             await ctx.send(str(exc))
             return
 
-        rows = await self.bot.pool.fetch(
+        rows = await self.bot.db.fetch(
             "SELECT name, action_type, guild_id, required_roles, channel_ids "
             "FROM dynamic_commands ORDER BY name"
         )

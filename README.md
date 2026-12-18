@@ -1,6 +1,6 @@
-# Discord Bot
+# Kahya
 
-A self-hosted Discord bot built with `discord.py` that lets server administrators create **custom prefix commands** and **automatic message triggers** at runtime. Everything is stored in PostgreSQL, so commands, triggers, and admins survive restarts.
+A self-hosted Discord bot built with `discord.py` that lets server administrators create **custom prefix commands** and **automatic message triggers** at runtime. It stores everything in PostgreSQL or a local SQLite file (selected with `DB_TYPE`), so commands, triggers, and admins survive restarts.
 
 ## Features
 
@@ -10,27 +10,32 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **Role-based bot administration** — the bot owner plus a DB-backed admin list manage content.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
-- **Docker deployment** — small Alpine image, non-root user, connects to an existing Postgres container.
+- **PostgreSQL or SQLite** — choose the backend with `DB_TYPE`; SQLite needs no database server and keeps everything in one file.
+- **Docker deployment** — small Alpine image, non-root user, connects to an existing Postgres container or a mounted SQLite volume.
 
 ## How it works
 
 ```
-bot.py          Entry point: bot class, DB pool, schema setup, extension loading, logging, error handling
-actions.py      Action types: parse arguments at creation time, execute against a message later
-scope.py        --role / --channel / --server flag parsing and list-filter helpers
-checks.py       admin_only() authorization / permission check
-errors.py       NotAuthorized and OutOfScope exceptions
-schema.sql      Idempotent database schema (tables, indexes, migrations via ALTER IF NOT EXISTS)
+bot.py            Entry point: bot class, extension loading, logging, error handling
+db.py             Database layer: PostgreSQL and SQLite backends behind one async interface
+actions.py        Action types: parse arguments at creation time, execute against a message later
+scope.py          --role / --channel / --server flag parsing and list-filter helpers
+checks.py         admin_only() authorization / permission check
+errors.py         NotAuthorized and OutOfScope exceptions
+schema.sql        PostgreSQL schema (idempotent; tables, indexes, migrations)
+schema_sqlite.sql SQLite schema (JSON list columns, INTEGER PRIMARY KEY)
 cogs/
-  admin.py      !admin add/remove/list — manages bot admins
-  dynamic.py    !command add/remove/list/actions — runtime custom commands
-  triggers.py   !trigger add/remove/list — message listeners with match cache and cooldown
-  utils.py      !ping, !botinfo, !clear
+  admin.py        !admin add/remove/list — manages bot admins
+  dynamic.py      !command add/remove/list/actions — runtime custom commands
+  triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
+  utils.py        !ping, !botinfo, !clear
 tests/
-  test_offline.py  Offline test suite with fake Discord objects and in-memory pool
+  test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
+  test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
+  test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
 ```
 
-At startup, `Bot.setup_hook()` opens an `asyncpg` pool (retrying 10 times, 3 seconds apart), applies `schema.sql`, and loads the four cogs. Each cog restores its state from PostgreSQL:
+At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, or `sqlite`), applies its schema, and loads the four cogs. The PostgreSQL backend retries the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
 
 - **Admin** caches the `bot_admins` table in memory.
 - **Dynamic** reads all `dynamic_commands` and registers each one as a real `discord.py` command.
@@ -152,7 +157,7 @@ Example:
 ### Prerequisites
 
 - Python 3.13 (Docker image uses `python:3.13-alpine`)
-- PostgreSQL
+- PostgreSQL (default backend) **or** SQLite (built into Python; `aiosqlite` is installed from `requirements.txt`)
 - A Discord bot token with the **Message Content** intent enabled in the Discord Developer Portal
 
 ### Environment variables
@@ -164,16 +169,32 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. |
-| `DB_HOST` | `db` | PostgreSQL host. |
-| `DB_PORT` | `5432` | PostgreSQL port. |
-| `POSTGRES_USER` | `botuser` | PostgreSQL user. |
-| `POSTGRES_PASSWORD` | — | PostgreSQL password. |
-| `POSTGRES_DB` | `botdb` | Database name. |
-| `DB_POOL_MAX` | `2` | Maximum asyncpg pool connections. |
+| `DB_TYPE` | `postgres` | Database backend: `postgres` or `sqlite`. |
+| `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). |
+| `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
+| `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
+| `POSTGRES_USER` | `botuser` | PostgreSQL user (when `DB_TYPE=postgres`). |
+| `POSTGRES_PASSWORD` | — | PostgreSQL password (when `DB_TYPE=postgres`). |
+| `POSTGRES_DB` | `botdb` | Database name (when `DB_TYPE=postgres`). |
+| `DB_POOL_MAX` | `2` | Maximum asyncpg pool connections (PostgreSQL only). |
 | `DISCORD_PROXY` | empty | Optional HTTP(S) proxy for Discord traffic. |
 | `DB_NETWORK` | — (compose only) | Name of the external Docker network containing the existing Postgres container. |
 
-### Docker (recommended)
+### SQLite (no database server)
+
+Set `DB_TYPE=sqlite` in `.env` to use a single local file instead of PostgreSQL:
+
+```env
+DISCORD_TOKEN=...
+BOT_PREFIX=!
+OWNER_IDS=123456789012345678
+DB_TYPE=sqlite
+SQLITE_PATH=bot.db
+```
+
+No PostgreSQL container or Docker network is needed. The database file (and its parent directory) is created automatically on first start; keep the file backed up.
+
+### Docker (recommended for PostgreSQL)
 
 Postgres is expected to be running as an existing container on an external Docker network:
 
@@ -192,6 +213,14 @@ docker compose up -d --build
 
 The container joins both the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`). The image runs as the non-root `botuser`.
 
+To run with SQLite in Docker instead, bypass `docker-compose.yml` (it requires `DB_NETWORK`) and mount a volume for the database file:
+
+```bash
+docker build -t kahya .
+docker run -d --name kahya --env-file .env -v kahya-data:/data kahya
+# with DB_TYPE=sqlite and SQLITE_PATH=/data/kahya.db in .env
+```
+
 ### Local
 
 ```bash
@@ -203,12 +232,19 @@ python bot.py
 
 ## Database
 
-`schema.sql` is applied automatically at every startup and is idempotent (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`).
+Two backends are available, selected by `DB_TYPE`:
+
+- **PostgreSQL** (default) — uses `asyncpg` and `schema.sql`. Applied automatically at every startup; idempotent (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`).
+- **SQLite** — uses `aiosqlite` and `schema_sqlite.sql`. Data lives in the single file at `SQLITE_PATH` (default `bot.db`), created automatically. List columns are stored as JSON text; the schema is applied at startup and is idempotent.
+
+Both schemas define the same tables:
 
 - `dynamic_commands` — custom commands: name, action type, payload, required roles, guild, channels.
 - `dynamic_triggers` — triggers: guild, match type, pattern, action, payload, author, allowed roles/channels, creation time.
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
+
+Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `apply_schema`, `close`). `execute` returns the affected row count on both backends. Queries are written with `$1` placeholders; the SQLite backend translates them to `?` and reorders arguments as needed. Supporting another database (for example MySQL) means implementing this interface in `db.py` and registering it in `create_database()`.
 
 ## Logging & errors
 
@@ -220,10 +256,12 @@ python bot.py
 
 ## Tests
 
-The offline test suite runs the real `discord.py` cogs against fake Discord objects and an in-memory fake pool. It does not contact Discord or PostgreSQL.
+The tests do not contact Discord or PostgreSQL. Run them from the project folder with the dependencies installed:
 
 ```bash
-python tests/test_offline.py
+python tests/test_offline.py     # cogs with fake Discord objects + in-memory fake DB
+python tests/test_db.py          # backend layer: real SQLite file + fake PostgreSQL wrapper
+python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 ```
 
-It prints `PASS`/`FAIL` per check and a summary. Note that SQL syntax and `schema.sql` are not exercised by these tests.
+Each prints `PASS`/`FAIL` per check and a summary; `test_db.py` and `test_sqlite_e2e.py` exit non-zero on failure. SQLite SQL and both schemas are exercised by the SQLite tests; PostgreSQL-specific SQL is not executed by these tests.
