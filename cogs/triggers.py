@@ -129,7 +129,7 @@ class Triggers(commands.Cog):
             self._last_fired[key] = now
 
             action = ACTIONS.get(trig.action_type)
-            if action is None:
+            if action is None or not action.allow_in_triggers:
                 return
             try:
                 await action.run(message, trig.payload)
@@ -183,6 +183,12 @@ class Triggers(commands.Cog):
         if action_obj is None:
             await ctx.send(
                 f"Unknown action `{action}`. Available: " + ", ".join(f"`{n}`" for n in ACTIONS)
+            )
+            return
+        if not action_obj.allow_in_triggers:
+            await ctx.send(
+                f"The `{action_obj.name}` action can't be used in triggers.",
+                allowed_mentions=NO_MENTIONS,
             )
             return
         if len(self._cache.get(ctx.guild.id, [])) >= MAX_PER_GUILD:

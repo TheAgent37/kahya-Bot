@@ -42,10 +42,11 @@ class FakeDM:
         OUT.append((self.id, content, kw)); return NS()
 
 class FakeRole:
-    def __init__(self, id, name, permissions=None):
+    def __init__(self, id, name, permissions=None, members=()):
         self.id, self.name = id, name
         self.permissions = permissions or discord.Permissions.none()
         self.managed = False
+        self.members = list(members)
     def is_default(self): return False
     def is_assignable(self): return True
     def __ge__(self, other): return False
@@ -56,13 +57,15 @@ class FakeGuild:
         self.me = NS(id=999, display_name="bot", top_role=NS())
         self._roles = {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP Üye")} if id == G_A else {}
         self._channels = {}
+        self._members = {}
     def get_role(self, i): return self._roles.get(i)
+    def get_member(self, i): return self._members.get(i)
     def get_channel(self, i): return self._channels.get(i)
     get_channel_or_thread = get_channel
 
 class FakeMember:
-    def __init__(self, id, roles=()):
-        self.id, self.bot, self.display_name = id, False, f"user{id % 100}"
+    def __init__(self, id, roles=(), bot=False):
+        self.id, self.bot, self.display_name = id, bot, f"user{id % 100}"
         self.roles = [NS(id=r) for r in roles]; self.mention = f"<@{id}>"
         self.send = AsyncMock()
     def __str__(self): return self.display_name
@@ -214,6 +217,7 @@ async def main():
     # -- built-ins
     out, logs = await say(bot, "!ping", user, a1)
     check("!ping replies with latency", out and "42 ms" in out[0], out)
+    check("members intent enabled for dmrole", bot.intents.members is True, bot.intents)
     out, _ = await say(bot, "!help", user, a1)
     check("!help lists available commands", out and "ping" in str(out[0]).lower(), out)
     check("on_command logged INFO row", logs and logs[0] == ("INFO", "ping", USER), logs)
@@ -354,6 +358,105 @@ async def main():
     except actions_mod.ActionError as exc:
         blocked = "Try again" in str(exc)
     check("dm action has per-user cooldown", dm_user.send.await_count == 1 and blocked, (dm_user.send.await_count, blocked))
+
+    # -- bulk DM actions
+    check(
+        "bulk DM actions have 120s cooldowns and 1s send delay",
+        actions_mod.ACTION_COOLDOWNS.get("dmusers") == 120.0
+        and actions_mod.ACTION_COOLDOWNS.get("dmrole") == 120.0
+        and actions_mod.BULK_DM_DELAY == 1.0,
+        (actions_mod.ACTION_COOLDOWNS, getattr(actions_mod, "BULK_DM_DELAY", None)),
+    )
+    actions_mod.BULK_DM_DELAY = 0
+    dm_a, dm_b = FakeMember(8101), FakeMember(8102)
+    dm_bot = FakeMember(8103, bot=True)
+    dm_fail = FakeMember(8104)
+    dm_fail.send = AsyncMock(side_effect=discord.HTTPException(NS(status=403, reason="Forbidden"), "closed DMs"))
+    gA._members = {m.id: m for m in (dm_a, dm_b, dm_bot, dm_fail)}
+
+    out, _ = await say(bot, f"!command add blast dmusers <@{dm_a.id}> {dm_b.id} | Hello {{username}} from {{server}}", admin, a1)
+    check("dmusers action saved", out and "saved (dmusers)" in out[0], out)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!blast", user, a1)
+    check(
+        "dmusers sends to listed users with invoker placeholders",
+        out == ["Delivered: 2, failed: 0"]
+        and dm_a.send.await_count == 1
+        and dm_b.send.await_count == 1
+        and dm_a.send.call_args.args[0] == "Hello user3 from Alpha"
+        and dm_b.send.call_args.args[0] == "Hello user3 from Alpha"
+        and dm_a.send.call_args.kwargs.get("allowed_mentions") is not None
+        and not dm_a.send.call_args.kwargs["allowed_mentions"].everyone,
+        (out, dm_a.send.call_args_list, dm_b.send.call_args_list),
+    )
+
+    out, _ = await say(bot, f"!command add toomany dmusers {' '.join(str(800000000000000000 + i) for i in range(26))} | hi", admin, a1)
+    check("dmusers rejects more than 25 users", out and "at most 25" in out[0] and "toomany" not in bot.db.cmds, out)
+    out, _ = await say(bot, f"!command add botdm dmusers <@{dm_bot.id}> | hi", admin, a1)
+    check("dmusers rejects bots at parse time", out and "bot" in out[0].lower() and "botdm" not in bot.db.cmds, out)
+
+    actions_mod._last_action_run.clear()
+    dm_a.send.reset_mock()
+    dm_fail.send.reset_mock()
+    before_self = user.send.await_count
+    out, _ = await say(bot, f"!command add blast2 dmusers <@{USER}> <@{dm_a.id}> <@{dm_fail.id}> | again", admin, a1)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!blast2", user, a1)
+    check(
+        "dmusers skips self, counts closed DMs as failed",
+        out == ["Delivered: 1, failed: 1"]
+        and dm_a.send.await_count == 1
+        and dm_fail.send.await_count == 1
+        and user.send.await_count == before_self,
+        (out, dm_a.send.await_count, dm_fail.send.await_count, user.send.await_count),
+    )
+
+    actions_mod._last_action_run.clear()
+    dm_a.send.reset_mock()
+    one_msg = FakeMessage("x", user, a1)
+    await actions_mod.ACTIONS["dmusers"].run(one_msg, f"{dm_a.id}|one")
+    blocked = False
+    try:
+        await actions_mod.ACTIONS["dmusers"].run(one_msg, f"{dm_a.id}|two")
+    except actions_mod.ActionError as exc:
+        blocked = "Try again" in str(exc)
+    check("dmusers enforces per-user action cooldown", blocked and dm_a.send.await_count == 1, (blocked, dm_a.send.await_count))
+
+    role_dm = FakeRole(10**15 + 8301, "Announce", members=[dm_a, dm_b, dm_bot, user, dm_fail])
+    gA._roles[role_dm.id] = role_dm
+    out, _ = await say(bot, f"!command add announce dmrole <@&{role_dm.id}> | Hi {{user}}", admin, a1)
+    check("dmrole action saved", out and "saved (dmrole)" in out[0], out)
+    actions_mod._last_action_run.clear()
+    dm_a.send.reset_mock(); dm_b.send.reset_mock(); dm_bot.send.reset_mock(); dm_fail.send.reset_mock(); user.send.reset_mock()
+    out, _ = await say(bot, "!announce", user, a1)
+    check(
+        "dmrole sends to role members, skips bots/self, counts failures",
+        out == ["Delivered: 2, failed: 1"]
+        and dm_a.send.await_count == 1
+        and dm_b.send.await_count == 1
+        and dm_bot.send.await_count == 0
+        and user.send.await_count == 0
+        and dm_a.send.call_args.args[0] == f"Hi <@{USER}>",
+        (out, dm_a.send.await_count, dm_b.send.await_count, dm_bot.send.await_count, user.send.await_count),
+    )
+
+    big_members = [FakeMember(8200 + i) for i in range(51)]
+    big_role = FakeRole(10**15 + 8302, "BigRole", members=big_members)
+    gA._roles[big_role.id] = big_role
+    out, _ = await say(bot, f"!command add bigdm dmrole {big_role.id} | hi", admin, a1)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!bigdm", user, a1)
+    check(
+        "dmrole rejects roles over 50 members",
+        out and "too many" in out[0].lower() and all(m.send.await_count == 0 for m in big_members),
+        out,
+    )
+
+    out, _ = await say(bot, f"!trigger add contains hi dmusers <@{dm_a.id}> | hi", admin, a1)
+    check("dmusers rejected in trigger add", out and "trigger" in out[0].lower() and not any(t["action_type"] == "dmusers" for t in bot.db.trigs.values()), out)
+    out, _ = await say(bot, f"!trigger add contains hi dmrole <@&{role_dm.id}> | hi", admin, a1)
+    check("dmrole rejected in trigger add", out and "trigger" in out[0].lower() and not any(t["action_type"] == "dmrole" for t in bot.db.trigs.values()), out)
+    actions_mod.BULK_DM_DELAY = 1.0
 
     # -- scoped commands
     out, _ = await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
