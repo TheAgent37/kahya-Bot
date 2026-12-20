@@ -1,9 +1,9 @@
 import logging
-import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import regex
 from discord.ext import commands
 
 from actions import ACTIONS, NO_MENTIONS, ActionError
@@ -24,14 +24,25 @@ COOLDOWN = 5.0          # seconds, per trigger per channel
 MAX_PATTERN = 100
 MAX_SCAN = 500          # only the first N characters of a message are matched
 MAX_PER_GUILD = 50
+REGEX_TIMEOUT = 0.05    # seconds; bounds regex backtracking on every match
+REGEX_PROBES = ("a" * 30 + "!", "ab" * 30)
 
 
-def _compile(match_type: str, pattern: str) -> re.Pattern | None:
+def _compile(match_type: str, pattern: str) -> regex.Pattern | None:
     if match_type == "regex":
-        return re.compile(pattern, re.IGNORECASE)
+        return regex.compile(pattern, regex.IGNORECASE)
     if match_type == "word":
-        return re.compile(r"(?<!\w)" + re.escape(pattern) + r"(?!\w)", re.IGNORECASE)
+        return regex.compile(r"(?<!\w)" + regex.escape(pattern) + r"(?!\w)", regex.IGNORECASE)
     return None
+
+
+def _check_regex_speed(compiled: regex.Pattern) -> None:
+    """Reject patterns that take too long on simple adversarial inputs."""
+    for sample in REGEX_PROBES:
+        try:
+            compiled.search(sample, timeout=REGEX_TIMEOUT)
+        except TimeoutError:
+            raise ActionError("Invalid or too slow regex") from None
 
 
 @dataclass(slots=True)
@@ -42,14 +53,18 @@ class Trigger:
     pattern: str
     action_type: str
     payload: str
-    regex: re.Pattern | None = None
+    regex: regex.Pattern | None = None
     required_roles: list[int] = field(default_factory=list)
     channel_ids: list[int] = field(default_factory=list)
 
     def matches(self, content: str) -> bool:
         text = content[:MAX_SCAN]
         if self.regex is not None:
-            return self.regex.search(text) is not None
+            try:
+                return self.regex.search(text, timeout=REGEX_TIMEOUT) is not None
+            except TimeoutError:
+                logger.warning("Trigger %s regex timed out", self.id)
+                return False
         text, pat = text.casefold(), self.pattern.casefold()
         if self.match_type == "exact":
             return text.strip() == pat
@@ -78,7 +93,7 @@ class Triggers(commands.Cog):
         for row in rows:
             try:
                 trig = Trigger(**dict(row), regex=_compile(row["match_type"], row["pattern"]))
-            except re.error:
+            except regex.error:
                 logger.warning("Skipped trigger %s (invalid regex)", row["id"])
                 continue
             self._cache.setdefault(trig.guild_id, []).append(trig)
@@ -155,9 +170,14 @@ class Triggers(commands.Cog):
             await ctx.send(f"Pattern must be 1-{MAX_PATTERN} characters.")
             return
         try:
-            regex = _compile(match, pattern)
-        except re.error as exc:
+            compiled = _compile(match, pattern)
+            if match == "regex":
+                _check_regex_speed(compiled)
+        except regex.error as exc:
             await ctx.send(f"Invalid regex: {exc}", allowed_mentions=NO_MENTIONS)
+            return
+        except ActionError as exc:
+            await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
             return
         action_obj = ACTIONS.get(action.lower())
         if action_obj is None:
@@ -188,7 +208,7 @@ class Triggers(commands.Cog):
         self._cache.setdefault(ctx.guild.id, []).append(
             Trigger(
                 trig_id, ctx.guild.id, match, pattern, action_obj.name, payload,
-                regex, scope.role_ids, scope.channel_ids,
+                compiled, scope.role_ids, scope.channel_ids,
             )
         )
         extra = f" ({scope.summary()})" if scope.summary() else ""

@@ -138,7 +138,7 @@ Match types (all case-insensitive, checked against the first 500 characters of a
 - `word` — whole-word match.
 - `exact` — full message equals the pattern (trimmed).
 - `starts` — message starts with the pattern.
-- `regex` — Python regex (`re.search`, case-insensitive; invalid regexes are rejected on add and skipped on load).
+- `regex` — case-insensitive regex with a 50 ms match timeout (`regex` package); invalid or pathologically slow regexes are rejected on add and skipped on load.
 
 Patterns are limited to 100 characters. Limits and behavior:
 
@@ -296,4 +296,4 @@ python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; `test_db.py`, `test_mysql.py`, and `test_sqlite_e2e.py` exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+Each prints `PASS`/`FAIL` per check and a summary; all four exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
