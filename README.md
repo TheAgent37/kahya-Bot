@@ -75,7 +75,7 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 `role` refuses to assign:
 
 - `@everyone` and integration-managed roles,
-- roles with any of: Administrator, Manage Server, Manage Roles, Manage Channels, Manage Messages, Manage Webhooks, Kick Members, Ban Members, Moderate Members, Mention Everyone,
+- roles with any of: Administrator, Manage Server, Manage Roles, Manage Channels, Manage Messages, Manage Webhooks, Manage Threads, Manage Nicknames, Manage Expressions, Manage Events, View Audit Log, Kick Members, Ban Members, Moderate Members, Mute Members, Deafen Members, Move Members, Mention Everyone,
 - roles at or above the bot's own top role.
 
 ### Scope restrictions
@@ -97,6 +97,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | Command | Access | Description |
 |---|---|---|
 | `!ping` | everyone | Show websocket latency. |
+| `!help` | everyone | List available built-in and custom commands (respects permissions and scope). |
 | `!botinfo` | everyone | Uptime, memory, latency, server count, Python and discord.py versions. |
 | `!clear <amount>` | admin, server-only | Delete the last 1–100 messages. Bot needs Manage Messages and Read Message History. |
 | `!admin add <user>` | owner only | Grant a user bot admin access (mention or ID; bots rejected). |
@@ -173,7 +174,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
-| `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. |
+| `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). |
 | `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
@@ -189,7 +190,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `MYSQL_DB` | `botdb` | MySQL/MariaDB database name (when `DB_TYPE=mysql`). |
 | `MYSQL_POOL_MAX` | `2` | Maximum aiomysql pool connections (MySQL only). |
 | `DISCORD_PROXY` | empty | Optional HTTP(S) proxy for Discord traffic. |
-| `DB_NETWORK` | — (compose only) | Name of the external Docker network containing the existing Postgres or MySQL container. |
+| `DB_NETWORK` | — (compose overlays) | Name of the external Docker network containing the existing Postgres or MySQL container. |
 
 ### SQLite (no database server)
 
@@ -224,18 +225,13 @@ MYSQL_POOL_MAX=2
 
 Create the database and user beforehand; the bot creates its own tables at startup. MySQL 8's default `caching_sha2_password` authentication works because `cryptography` is installed from `requirements.txt`. Role and channel lists are stored in `JSON` columns.
 
-### Docker (recommended for PostgreSQL or MySQL)
+### Docker
 
-Postgres or MySQL is expected to be running as an existing container on an external Docker network:
+The base `docker-compose.yml` runs the bot with SQLite and a named volume for the database file. Set these values in `.env`:
 
-```
-# .env
-DB_NETWORK=your_database_network
-DB_HOST=your_postgres_container
-# For MySQL instead:
-# DB_TYPE=mysql
-# MYSQL_HOST=your_mysql_container
-...
+```env
+DB_TYPE=sqlite
+SQLITE_PATH=/data/kahya.db
 ```
 
 Then:
@@ -244,15 +240,28 @@ Then:
 docker compose up -d --build
 ```
 
-The container joins both the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`). The image runs as the non-root `botuser`.
+The `kahya-data` volume stores `/data`, so the SQLite file survives container rebuilds. The image runs as the non-root `botuser`.
 
-To run with SQLite in Docker instead, bypass `docker-compose.yml` (it requires `DB_NETWORK`) and mount a volume for the database file:
+For PostgreSQL or MySQL, keep the existing database container on an external Docker network and add the matching overlay so the bot joins it:
+
+```env
+# .env
+DB_TYPE=postgres
+DB_NETWORK=your_database_network
+DB_HOST=your_postgres_container
+# For MySQL instead:
+# DB_TYPE=mysql
+# MYSQL_HOST=your_mysql_container
+```
 
 ```bash
-docker build -t kahya .
-docker run -d --name kahya --env-file .env -v kahya-data:/data kahya
-# with DB_TYPE=sqlite and SQLITE_PATH=/data/kahya.db in .env
+# PostgreSQL
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+# MySQL / MariaDB
+docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
 ```
+
+The base file needs no external network, so SQLite works without `DB_NETWORK`. Both overlays join the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`), and fail fast if `DB_NETWORK` is missing.
 
 ### Local
 

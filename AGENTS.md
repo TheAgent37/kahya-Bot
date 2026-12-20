@@ -110,7 +110,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Role permissions
 - Channel restrictions  
 - Server-specific limitations
-- Flag parsing from command arguments:
+- Flag parsing from command arguments (accepts ASCII `"..."` and curly `“...”` quotes):
   - `--role @Role` 
   - `--channel #chan`
   - `--server`
@@ -144,15 +144,17 @@ Handles restrictions on where and who can use commands/triggers:
 ### Required Variables (.env)
 - `DISCORD_TOKEN`: Discord bot token
 - Database connection parameters: host, port, user, password, database name 
+- `DB_TYPE`: `postgres` (default), `sqlite`, or `mysql`
+- `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
 - Optional proxy settings for Discord API calls
-- Owner IDs for multi-owner setups  
+- Owner IDs for multi-owner setups (empty falls back to the Discord application owner/team)
 - Command prefix configuration
 
 ### Deployment
 - Containerized with Docker (Python 3.13 Alpine)
 - Runs as non-root `botuser` account
-- Uses PostgreSQL connection pooling with configurable limits
-- External network dependency on existing Postgres container
+- Uses PostgreSQL, MySQL, or SQLite (selected by `DB_TYPE`)
+- `docker-compose.yml` is the SQLite base with a `kahya-data:/data` volume; `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
 
 ## Extension Points
 
