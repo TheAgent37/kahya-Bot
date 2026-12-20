@@ -217,7 +217,7 @@ async def test_sqlite():
 async def test_unknown_backend():
     from db import create_database
 
-    os.environ["DB_TYPE"] = "mysql"
+    os.environ["DB_TYPE"] = "oracle"
     try:
         await create_database()
         check("unknown DB_TYPE is rejected", False, "no error raised")
@@ -225,7 +225,7 @@ async def test_unknown_backend():
         msg = str(exc)
         check(
             "unknown DB_TYPE is rejected with supported options",
-            "postgres" in msg and "sqlite" in msg,
+            "postgres" in msg and "sqlite" in msg and "mysql" in msg,
             msg,
         )
 

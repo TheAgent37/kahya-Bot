@@ -1,6 +1,6 @@
 # Kahya
 
-A self-hosted Discord bot built with `discord.py` that lets server administrators create **custom prefix commands** and **automatic message triggers** at runtime. It stores everything in PostgreSQL or a local SQLite file (selected with `DB_TYPE`), so commands, triggers, and admins survive restarts.
+A self-hosted Discord bot built with `discord.py` that lets server administrators create **custom prefix commands** and **automatic message triggers** at runtime. It stores everything in PostgreSQL, MySQL/MariaDB, or a local SQLite file (selected with `DB_TYPE`), so commands, triggers, and admins survive restarts.
 
 ## Features
 
@@ -10,20 +10,21 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **Role-based bot administration** — the bot owner plus a DB-backed admin list manage content.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
-- **PostgreSQL or SQLite** — choose the backend with `DB_TYPE`; SQLite needs no database server and keeps everything in one file.
-- **Docker deployment** — small Alpine image, non-root user, connects to an existing Postgres container or a mounted SQLite volume.
+- **PostgreSQL, MySQL, or SQLite** — choose the backend with `DB_TYPE`; SQLite needs no database server and keeps everything in one file.
+- **Docker deployment** — small Alpine image, non-root user, connects to an existing Postgres/MySQL container or a mounted SQLite volume.
 
 ## How it works
 
 ```
 bot.py            Entry point: bot class, extension loading, logging, error handling
-db.py             Database layer: PostgreSQL and SQLite backends behind one async interface
+db.py             Database layer: PostgreSQL, MySQL, and SQLite backends behind one async interface
 actions.py        Action types: parse arguments at creation time, execute against a message later
 scope.py          --role / --channel / --server flag parsing and list-filter helpers
 checks.py         admin_only() authorization / permission check
 errors.py         NotAuthorized and OutOfScope exceptions
 schema.sql        PostgreSQL schema (idempotent; tables, indexes, migrations)
 schema_sqlite.sql SQLite schema (JSON list columns, INTEGER PRIMARY KEY)
+schema_mysql.sql  MySQL/MariaDB schema (JSON list columns, InnoDB, utf8mb4)
 cogs/
   admin.py        !admin add/remove/list — manages bot admins
   dynamic.py      !command add/remove/list/actions — runtime custom commands
@@ -32,10 +33,11 @@ cogs/
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
   test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
+  test_mysql.py      MySQL backend tests with a fake aiomysql driver
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
 ```
 
-At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, or `sqlite`), applies its schema, and loads the four cogs. The PostgreSQL backend retries the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
+At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The PostgreSQL and MySQL backends retry the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
 
 - **Admin** caches the `bot_admins` table in memory.
 - **Dynamic** reads all `dynamic_commands` and registers each one as a real `discord.py` command.
@@ -157,7 +159,7 @@ Example:
 ### Prerequisites
 
 - Python 3.13 (Docker image uses `python:3.13-alpine`)
-- PostgreSQL (default backend) **or** SQLite (built into Python; `aiosqlite` is installed from `requirements.txt`)
+- PostgreSQL (default backend), MySQL 8+/MariaDB, **or** SQLite (built into Python; `aiosqlite` is installed from `requirements.txt`)
 - A Discord bot token with the **Message Content** intent enabled in the Discord Developer Portal
 
 ### Environment variables
@@ -169,7 +171,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. |
-| `DB_TYPE` | `postgres` | Database backend: `postgres` or `sqlite`. |
+| `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). |
 | `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
 | `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
@@ -177,8 +179,14 @@ Copy `.env.example` to `.env` and fill in the values:
 | `POSTGRES_PASSWORD` | — | PostgreSQL password (when `DB_TYPE=postgres`). |
 | `POSTGRES_DB` | `botdb` | Database name (when `DB_TYPE=postgres`). |
 | `DB_POOL_MAX` | `2` | Maximum asyncpg pool connections (PostgreSQL only). |
+| `MYSQL_HOST` | `mysql` | MySQL/MariaDB host (when `DB_TYPE=mysql`). |
+| `MYSQL_PORT` | `3306` | MySQL/MariaDB port (when `DB_TYPE=mysql`). |
+| `MYSQL_USER` | `botuser` | MySQL/MariaDB user (when `DB_TYPE=mysql`). |
+| `MYSQL_PASSWORD` | — | MySQL/MariaDB password (when `DB_TYPE=mysql`). |
+| `MYSQL_DB` | `botdb` | MySQL/MariaDB database name (when `DB_TYPE=mysql`). |
+| `MYSQL_POOL_MAX` | `2` | Maximum aiomysql pool connections (MySQL only). |
 | `DISCORD_PROXY` | empty | Optional HTTP(S) proxy for Discord traffic. |
-| `DB_NETWORK` | — (compose only) | Name of the external Docker network containing the existing Postgres container. |
+| `DB_NETWORK` | — (compose only) | Name of the external Docker network containing the existing Postgres or MySQL container. |
 
 ### SQLite (no database server)
 
@@ -194,14 +202,36 @@ SQLITE_PATH=bot.db
 
 No PostgreSQL container or Docker network is needed. The database file (and its parent directory) is created automatically on first start; keep the file backed up.
 
-### Docker (recommended for PostgreSQL)
+### MySQL / MariaDB
 
-Postgres is expected to be running as an existing container on an external Docker network:
+Set `DB_TYPE=mysql` and point the `MYSQL_*` variables at a MySQL 8+ or MariaDB server:
+
+```env
+DISCORD_TOKEN=...
+BOT_PREFIX=!
+OWNER_IDS=123456789012345678
+DB_TYPE=mysql
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=botuser
+MYSQL_PASSWORD=change-me
+MYSQL_DB=botdb
+MYSQL_POOL_MAX=2
+```
+
+Create the database and user beforehand; the bot creates its own tables at startup. MySQL 8's default `caching_sha2_password` authentication works because `cryptography` is installed from `requirements.txt`. Role and channel lists are stored in `JSON` columns.
+
+### Docker (recommended for PostgreSQL or MySQL)
+
+Postgres or MySQL is expected to be running as an existing container on an external Docker network:
 
 ```
 # .env
-DB_NETWORK=your_postgres_network
+DB_NETWORK=your_database_network
 DB_HOST=your_postgres_container
+# For MySQL instead:
+# DB_TYPE=mysql
+# MYSQL_HOST=your_mysql_container
 ...
 ```
 
@@ -232,19 +262,20 @@ python bot.py
 
 ## Database
 
-Two backends are available, selected by `DB_TYPE`:
+Three backends are available, selected by `DB_TYPE`:
 
 - **PostgreSQL** (default) — uses `asyncpg` and `schema.sql`. Applied automatically at every startup; idempotent (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`).
 - **SQLite** — uses `aiosqlite` and `schema_sqlite.sql`. Data lives in the single file at `SQLITE_PATH` (default `bot.db`), created automatically. List columns are stored as JSON text; the schema is applied at startup and is idempotent.
+- **MySQL / MariaDB** — uses `aiomysql` and `schema_mysql.sql` with InnoDB/`utf8mb4` tables. Lists are stored in `JSON` columns, and the schema (`CREATE TABLE IF NOT EXISTS`) is applied at startup. The bot translates PostgreSQL-style `ON CONFLICT` clauses to `ON DUPLICATE KEY UPDATE`, uses `lastrowid` for inserted trigger IDs, and emulates `DELETE ... RETURNING` with a lookup before the delete.
 
-Both schemas define the same tables:
+All three schemas define the same tables:
 
 - `dynamic_commands` — custom commands: name, action type, payload, required roles, guild, channels.
 - `dynamic_triggers` — triggers: guild, match type, pattern, action, payload, author, allowed roles/channels, creation time.
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
 
-Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `apply_schema`, `close`). `execute` returns the affected row count on both backends. Queries are written with `$1` placeholders; the SQLite backend translates them to `?` and reorders arguments as needed. Supporting another database (for example MySQL) means implementing this interface in `db.py` and registering it in `create_database()`.
+Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
 
 ## Logging & errors
 
@@ -256,12 +287,13 @@ Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fet
 
 ## Tests
 
-The tests do not contact Discord or PostgreSQL. Run them from the project folder with the dependencies installed:
+The tests do not contact Discord, PostgreSQL, or MySQL. Run them from the project folder with the dependencies installed:
 
 ```bash
 python tests/test_offline.py     # cogs with fake Discord objects + in-memory fake DB
 python tests/test_db.py          # backend layer: real SQLite file + fake PostgreSQL wrapper
+python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; `test_db.py` and `test_sqlite_e2e.py` exit non-zero on failure. SQLite SQL and both schemas are exercised by the SQLite tests; PostgreSQL-specific SQL is not executed by these tests.
+Each prints `PASS`/`FAIL` per check and a summary; `test_db.py`, `test_mysql.py`, and `test_sqlite_e2e.py` exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
