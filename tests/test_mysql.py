@@ -417,6 +417,24 @@ async def test_mysql_queries():
         (value, select_sql, select_args, delete_sql, delete_args),
     )
 
+    pool.queue(rowcount=4)
+    n = await database.purge_logs(30)
+    sql, args = pool.queries[-1]
+    check(
+        "mysql purge_logs uses DATE_SUB interval",
+        n == 4
+        and sql == "DELETE FROM bot_logs WHERE timestamp < DATE_SUB(NOW(), INTERVAL %s DAY)"
+        and args == (30,),
+        (n, sql, args),
+    )
+    before = len(pool.queries)
+    n0 = await database.purge_logs(0)
+    check(
+        "mysql purge_logs(0) is a no-op",
+        n0 == 0 and len(pool.queries) == before,
+        (n0, pool.queries[before:]),
+    )
+
     await database.close()
     check("mysql close closes and waits for the pool", pool.closed and pool.waited)
 

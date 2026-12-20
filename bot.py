@@ -4,7 +4,7 @@ import os
 from datetime import datetime, timezone
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from db import Database, create_database
@@ -21,11 +21,26 @@ logger = logging.getLogger("bot")
 EXTENSIONS = ("cogs.admin", "cogs.dynamic", "cogs.triggers", "cogs.utils")
 
 PREFIX = os.getenv("BOT_PREFIX", "").strip() or "!"
+DEFAULT_LOG_RETENTION_DAYS = 30
 
 
 def _owner_ids() -> set[int]:
     raw = os.getenv("OWNER_IDS", "")
     return {int(x) for x in raw.replace(",", " ").split() if x.isdigit()}
+
+
+def _log_retention_days() -> int:
+    raw = os.getenv("LOG_RETENTION_DAYS", "").strip()
+    if not raw:
+        return DEFAULT_LOG_RETENTION_DAYS
+    try:
+        days = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid LOG_RETENTION_DAYS %r; using %d", raw, DEFAULT_LOG_RETENTION_DAYS
+        )
+        return DEFAULT_LOG_RETENTION_DAYS
+    return max(days, 0)
 
 # Errors caused by the user rather than by the bot; logged as WARNING.
 USER_ERRORS = (
@@ -49,6 +64,7 @@ class Bot(commands.Bot):
             proxy=os.getenv("DISCORD_PROXY") or None,
         )
         self.start_time = datetime.now(timezone.utc)
+        self.log_retention_days = _log_retention_days()
 
     async def setup_hook(self) -> None:
         self.db = await create_database()
@@ -56,12 +72,27 @@ class Bot(commands.Bot):
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             logger.info("Loaded extension %s", ext)
+        if not self._purge_logs_loop.is_running():
+            self._purge_logs_loop.start()
 
     async def close(self) -> None:
+        if self._purge_logs_loop.is_running():
+            self._purge_logs_loop.cancel()
         await super().close()
         db = getattr(self, "db", None)
         if db is not None:
             await db.close()
+
+    @tasks.loop(hours=24)
+    async def _purge_logs_loop(self) -> None:
+        days = self.log_retention_days
+        if days <= 0:
+            return
+        try:
+            deleted = await self.db.purge_logs(days)
+            logger.info("Purged %d bot_logs rows older than %d days", deleted, days)
+        except Exception:
+            logger.exception("Failed to purge old bot_logs rows")
 
     # ---------------------------------------------------------------- logging
     async def write_log(self, level: str, command: str | None, user_id: int | None) -> None:

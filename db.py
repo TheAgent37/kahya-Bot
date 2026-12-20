@@ -5,6 +5,7 @@ Cogs only use the small async interface on `Database`:
     fetch(sql, *args)   -> list of dict rows
     fetchrow(...)       -> dict row or None
     fetchval(...)       -> first column of the first row or None
+    purge_logs(days)    -> delete old bot_logs rows, return count
     apply_schema()      -> create/upgrade tables
 
 Queries are written with PostgreSQL-style `$1` placeholders. Backends that use
@@ -44,6 +45,7 @@ class Database(Protocol):
     async def fetch(self, sql: str, *args: Any) -> list[dict]: ...
     async def fetchrow(self, sql: str, *args: Any) -> dict | None: ...
     async def fetchval(self, sql: str, *args: Any) -> Any: ...
+    async def purge_logs(self, days: int) -> int: ...
     async def close(self) -> None: ...
 
 
@@ -199,6 +201,14 @@ class PostgresDatabase:
     async def fetchval(self, sql: str, *args: Any) -> Any:
         return await self._pool.fetchval(sql, *args)
 
+    async def purge_logs(self, days: int) -> int:
+        if days <= 0:
+            return 0
+        return await self.execute(
+            "DELETE FROM bot_logs WHERE timestamp < now() - make_interval(days => $1)",
+            days,
+        )
+
     async def close(self) -> None:
         await self._pool.close()
 
@@ -254,6 +264,14 @@ class SQLiteDatabase:
         row = await cur.fetchone()
         await cur.close()
         return row[0] if row is not None else None
+
+    async def purge_logs(self, days: int) -> int:
+        if days <= 0:
+            return 0
+        return await self.execute(
+            "DELETE FROM bot_logs WHERE timestamp < datetime('now', '-' || $1 || ' days')",
+            days,
+        )
 
     async def close(self) -> None:
         await self._conn.close()
@@ -367,6 +385,14 @@ class MySQLDatabase:
             await cur.execute(query, ordered)
             row = await cur.fetchone()
             return row[0] if row is not None else None
+
+    async def purge_logs(self, days: int) -> int:
+        if days <= 0:
+            return 0
+        return await self.execute(
+            "DELETE FROM bot_logs WHERE timestamp < DATE_SUB(NOW(), INTERVAL $1 DAY)",
+            days,
+        )
 
     async def close(self) -> None:
         self._pool.close()
