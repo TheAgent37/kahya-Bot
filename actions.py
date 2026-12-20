@@ -3,8 +3,10 @@
 Each action validates its arguments once when a command/trigger is created
 (`parse`) and executes against a `discord.Message` later (`run`).
 """
+import math
 import random
 import re
+import time
 
 import discord
 from discord.ext import commands
@@ -27,6 +29,14 @@ DANGEROUS_PERMS = discord.Permissions(
 )
 
 _TOKEN_RE = re.compile(r"\{(user|username|server|channel)\}")
+
+# Per-user limits for actions with visible side effects, in seconds.
+ACTION_COOLDOWNS: dict[str, float] = {
+    "dm": 30.0,
+    "role": 10.0,
+}
+MAX_COOLDOWN_ENTRIES = 5000
+_last_action_run: dict[tuple[int, str], float] = {}
 
 
 class ActionError(Exception):
@@ -53,6 +63,26 @@ class Action:
     name = ""
     usage = ""
     description = ""
+    allow_in_triggers = True
+
+    def check_cooldown(self, message: discord.Message) -> None:
+        """Enforce the per-user cooldown for this action, if one is configured."""
+        seconds = ACTION_COOLDOWNS.get(self.name)
+        if not seconds:
+            return
+        key = (message.author.id, self.name)
+        now = time.monotonic()
+        last = _last_action_run.get(key)
+        if last is not None and now - last < seconds:
+            remaining = max(1, math.ceil(seconds - (now - last)))
+            raise ActionError(f"Try again in {remaining}s.")
+        if len(_last_action_run) >= MAX_COOLDOWN_ENTRIES:
+            cutoff = now - max(ACTION_COOLDOWNS.values())
+            for stale in [k for k, t in _last_action_run.items() if t <= cutoff]:
+                del _last_action_run[stale]
+            if len(_last_action_run) >= MAX_COOLDOWN_ENTRIES:
+                _last_action_run.clear()
+        _last_action_run[key] = now
 
     async def parse(self, ctx: commands.Context, arg: str) -> str:
         """Validate raw arguments and return the payload string to store."""
@@ -113,6 +143,7 @@ class DmAction(Action):
     description = "Send the text to the user in a DM."
 
     async def run(self, message, payload):
+        self.check_cooldown(message)
         try:
             await message.author.send(render(payload, message))
         except discord.HTTPException:
@@ -188,6 +219,7 @@ class RoleAction(Action):
         return str(role.id)
 
     async def run(self, message, payload):
+        self.check_cooldown(message)
         guild = message.guild
         if guild is None:
             raise ActionError("This only works in a server.")

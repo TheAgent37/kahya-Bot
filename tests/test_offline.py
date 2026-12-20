@@ -5,6 +5,7 @@ Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
 It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
 """
 import asyncio, os, sys, time, traceback
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
@@ -64,6 +65,8 @@ class FakeMessage:
         self.id, self.content, self.author, self.channel = FakeMessage._n, content, author, channel
         self.guild = channel.guild; self._state = MagicMock(); self.mentions = []; self.attachments = []
         self.add_reaction = AsyncMock(); self.remove_reaction = AsyncMock()
+        self.edited_at = None
+        self.created_at = datetime.now(timezone.utc)
 
 class FakePool:
     def __init__(self):
@@ -150,6 +153,14 @@ async def say(bot, content, author, channel):
     await asyncio.sleep(0.05)
     outs = [(c if c is not None else kw.get("embed")) for _, c, kw in OUT[o0:]]
     return outs, bot.db.logs[l0:]
+
+def reset_command_cooldowns(bot):
+    for cmd in bot.commands:
+        buckets = getattr(cmd, "_buckets", None)
+        cache = getattr(buckets, "_cache", None)
+        if cache is not None:
+            cache.clear()
+
 
 async def chat(bot, content, author, channel):
     """Plain (non-command) message, goes through on_message listeners."""
@@ -246,6 +257,28 @@ async def main():
     out, _ = await say(bot, "!command actions", user, a1)
     check("!command actions lists everything", out and all(k in out[0] for k in ("reply", "embed", "dm", "react", "random", "role", "--server")), out)
 
+    # -- per-user cooldowns
+    await say(bot, "!command add spammy reply slow down test", admin, a1)
+    out, _ = await say(bot, "!spammy", user, a1)
+    out2, _ = await say(bot, "!spammy", user, a1)
+    check("custom command cooldown blocks same user", out == ["slow down test"] and out2 and "Slow down" in out2[0], (out, out2))
+    out3, _ = await say(bot, "!spammy", stranger, a1)
+    check("custom command cooldown is per user", out3 == ["slow down test"], out3)
+
+    import actions as actions_mod
+    last_run = getattr(actions_mod, "_last_action_run", None)
+    if last_run is not None:
+        last_run.clear()
+    dm_user = FakeMember(9001)
+    dm_msg = FakeMessage("x", dm_user, a1)
+    await actions_mod.ACTIONS["dm"].run(dm_msg, "hello")
+    blocked = False
+    try:
+        await actions_mod.ACTIONS["dm"].run(dm_msg, "again")
+    except actions_mod.ActionError as exc:
+        blocked = "Try again" in str(exc)
+    check("dm action has per-user cooldown", dm_user.send.await_count == 1 and blocked, (dm_user.send.await_count, blocked))
+
     # -- scoped commands
     out, _ = await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
     row = bot.db.cmds.get("vault", {})
@@ -253,6 +286,7 @@ async def main():
     check("scoped add message mentions lock", out and "server-locked" in out[0] and "1 role" in out[0] and "1 channel" in out[0], out)
     out, _ = await say(bot, "!vault", modu, a1)
     check("vault: right guild+channel+role -> works", out == ["top secret"], out)
+    reset_command_cooldowns(bot)
     out, _ = await say(bot, "!vault", modu, thread)
     check("vault: thread under allowed channel -> works", out == ["top secret"], out)
     out, _ = await say(bot, "!vault", user, a1)

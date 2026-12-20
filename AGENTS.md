@@ -120,6 +120,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Uses discord.py command framework with custom checks
 - Implements scope validation during command execution  
 - Server admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
+- Dynamic command callbacks have a 3-second per-user cooldown; `dm` and `role` actions additionally enforce per-user cooldowns (`ACTION_COOLDOWNS` in `actions.py`)
 
 ### Trigger Matching
 - Supports multiple pattern matching types:

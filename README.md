@@ -68,6 +68,8 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 
 Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
 
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds and `role` to once per 10 seconds, for both commands and triggers. A second call within the window returns `Try again in Ns.`.
+
 Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`.
 
 `role` refuses to assign:
@@ -110,7 +112,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | `!command list [server/role/channel id]` | everyone | List custom commands. Non-admins see only global commands and those of the current server. |
 | `!command actions` | everyone | Show available actions, placeholders, and restriction flags. |
 
-Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot. A server admin can replace or remove a command owned by their server; global commands and commands owned by another server can only be changed or removed by the bot owner. Replacing a command also replaces its scope.
+Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot. A server admin can replace or remove a command owned by their server; global commands and commands owned by another server can only be changed or removed by the bot owner. Replacing a command also replaces its scope. Custom commands have a 3-second per-user cooldown (`Slow down` is returned on a repeat call).
 
 Examples:
 

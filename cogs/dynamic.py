@@ -102,8 +102,11 @@ class Dynamic(commands.Cog):
         if name in self._registered:
             self.bot.remove_command(name)
         self._scopes[name] = CommandScope(guild_id, set(role_ids), set(channel_ids))
+        callback = commands.cooldown(1, 3.0, commands.BucketType.user)(
+            self._make_callback(name)
+        )
         cmd = commands.Command(
-            self._make_callback(name),
+            callback,
             name=name,
             help="Custom command.",
             extras={"dynamic": True},

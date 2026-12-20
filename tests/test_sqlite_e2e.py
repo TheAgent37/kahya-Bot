@@ -11,6 +11,7 @@ import os
 import pathlib
 import sys
 import tempfile
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
@@ -113,6 +114,8 @@ class FakeMessage:
         self.attachments = []
         self.add_reaction = AsyncMock()
         self.remove_reaction = AsyncMock()
+        self.edited_at = None
+        self.created_at = datetime.now(timezone.utc)
 
 
 async def _ctx_send(self, content=None, **kw):
@@ -135,6 +138,14 @@ async def make_bot(path):
     for ext in botmod.EXTENSIONS:
         await bot.load_extension(ext)
     return bot
+
+
+def reset_cooldowns(bot):
+    for cmd in bot.commands:
+        buckets = getattr(cmd, "_buckets", None)
+        cache = getattr(buckets, "_cache", None)
+        if cache is not None:
+            cache.clear()
 
 
 async def say(bot, content, author, channel):
@@ -226,6 +237,7 @@ async def main():
         )
         out = await say(bot, "!vault", mod, a1)
         check("scoped command works in scope", out == ["top secret"], out)
+        reset_cooldowns(bot)
         out = await say(bot, "!vault", mod, thread)
         check("scoped command works in thread", out == ["top secret"], out)
         out = await say(bot, "!vault", mod, a2)
