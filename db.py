@@ -8,24 +8,27 @@ Cogs only use the small async interface on `Database`:
     apply_schema()      -> create/upgrade tables
 
 Queries are written with PostgreSQL-style `$1` placeholders. Backends that use
-another syntax (SQLite uses `?`) translate placeholders in `_translate`.
-Select the backend with DB_TYPE=postgres|sqlite.
+another syntax (SQLite uses `?`, MySQL uses `%s`) translate placeholders in
+`_translate`. Select the backend with DB_TYPE=postgres|sqlite|mysql.
 """
+import contextlib
 import json
 import logging
 import os
 import pathlib
 import re
 import sqlite3
+import warnings
 from typing import Any, Protocol
 
+import aiomysql
 import aiosqlite
 import asyncpg
 
 logger = logging.getLogger("bot.db")
 
 BASE_DIR = pathlib.Path(__file__).parent
-SUPPORTED_BACKENDS = ("postgres", "sqlite")
+SUPPORTED_BACKENDS = ("postgres", "sqlite", "mysql")
 _PLACEHOLDER_RE = re.compile(r"\$(\d+)")
 
 # SQLite has no array type; store lists as JSON text.
@@ -44,16 +47,33 @@ class Database(Protocol):
     async def close(self) -> None: ...
 
 
-def _translate(sql: str, args: tuple) -> tuple[str, tuple]:
-    """Rewrite `$1..$n` placeholders to `?` and order args to match."""
+def _translate(
+    sql: str,
+    args: tuple,
+    placeholder: str = "?",
+    escape_percent: bool = False,
+) -> tuple[str, tuple]:
+    """Rewrite `$1..$n` placeholders and order args to match.
+
+    MySQL's driver performs its own %-formatting, so literal percent signs must
+    be doubled before `%s` placeholders are introduced.
+    """
+    if escape_percent:
+        sql = sql.replace("%", "%%")
     order: list[int] = []
 
     def repl(match: re.Match) -> str:
         order.append(int(match.group(1)) - 1)
-        return "?"
+        return placeholder
 
     translated = _PLACEHOLDER_RE.sub(repl, sql)
     return translated, tuple(args[i] for i in order)
+
+
+def _split_sql_statements(script: str) -> list[str]:
+    """Split a simple SQL script into statements, ignoring full-line comments."""
+    lines = [line for line in script.splitlines() if not line.lstrip().startswith("--")]
+    return [stmt.strip() for stmt in "\n".join(lines).split(";") if stmt.strip()]
 
 
 def _parse_status_count(status: str) -> int:
@@ -62,6 +82,74 @@ def _parse_status_count(status: str) -> int:
         return int(status.rsplit(" ", 1)[-1])
     except (AttributeError, ValueError):
         return 0
+
+
+# MySQL rewrites for PostgreSQL syntax used by the cogs.
+_ON_CONFLICT_UPDATE_RE = re.compile(
+    r"\s+ON\s+CONFLICT\s*(?:\([^)]*\))?\s+DO\s+UPDATE\s+SET\s+"
+    r"(?P<assignments>.+?)\s*$",
+    re.I | re.S,
+)
+_ON_CONFLICT_NOTHING_RE = re.compile(
+    r"\s+ON\s+CONFLICT\s*(?:\([^)]*\))?\s+DO\s+NOTHING\s*$", re.I
+)
+_EXCLUDED_RE = re.compile(r"\bEXCLUDED\.([A-Za-z_]\w*)", re.I)
+_RETURNING_RE = re.compile(r"\s+RETURNING\s+([A-Za-z_]\w*)\s*$", re.I)
+_INSERT_RE = re.compile(r"(?is)^\s*INSERT\b")
+_INSERT_COLUMNS_RE = re.compile(
+    r"(?is)^\s*INSERT\s+INTO\s+[`A-Za-z_]\w*`?\s*\(([^)]*)\)"
+)
+_DELETE_RE = re.compile(
+    r"(?is)^\s*DELETE\s+FROM\s+([A-Za-z_]\w*)\s+WHERE\s+(.+)$"
+)
+_JSON_COLUMNS = frozenset({"required_roles", "channel_ids"})
+
+
+def _rewrite_on_conflict(sql: str) -> str:
+    """Translate PostgreSQL ON CONFLICT clauses to MySQL syntax."""
+    match = _ON_CONFLICT_UPDATE_RE.search(sql)
+    if match:
+        assignments = _EXCLUDED_RE.sub(r"VALUES(\1)", match.group("assignments"))
+        return sql[: match.start()] + " ON DUPLICATE KEY UPDATE " + assignments
+
+    match = _ON_CONFLICT_NOTHING_RE.search(sql)
+    if match:
+        base = sql[: match.start()].rstrip()
+        insert = _INSERT_COLUMNS_RE.match(base)
+        if insert:
+            first_column = insert.group(1).split(",", 1)[0].strip().strip("`")
+            if re.fullmatch(r"[A-Za-z_]\w*", first_column):
+                return (
+                    f"{base} ON DUPLICATE KEY UPDATE "
+                    f"{first_column} = {first_column}"
+                )
+        return re.sub(
+            r"(?is)^(\s*)INSERT\s+INTO\b", r"\1INSERT IGNORE INTO", base, count=1
+        )
+    return sql
+
+
+def _mysql_arg(value: Any) -> Any:
+    """Encode lists as JSON text; MySQL has no array type."""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return json.dumps(list(value))
+    return value
+
+
+def _decode_json_value(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode()
+    if isinstance(value, str):
+        return json.loads(value)
+    return value
+
+
+def _row_to_dict(columns: list[str], row) -> dict:
+    data = dict(zip(columns, row))
+    for key in _JSON_COLUMNS:
+        if key in data:
+            data[key] = _decode_json_value(data[key])
+    return data
 
 
 class PostgresDatabase:
@@ -171,6 +259,120 @@ class SQLiteDatabase:
         await self._conn.close()
 
 
+class MySQLDatabase:
+    name = "mysql"
+
+    def __init__(self, pool: aiomysql.Pool, schema_path: pathlib.Path | None = None):
+        self._pool = pool
+        self._schema_path = pathlib.Path(schema_path or BASE_DIR / "schema_mysql.sql")
+
+    @classmethod
+    async def connect(cls) -> "MySQLDatabase":
+        import asyncio
+
+        kwargs = dict(
+            host=os.getenv("MYSQL_HOST", "mysql"),
+            port=int(os.getenv("MYSQL_PORT", "3306")),
+            user=os.getenv("MYSQL_USER", "botuser"),
+            password=os.getenv("MYSQL_PASSWORD", ""),
+            db=os.getenv("MYSQL_DB", "botdb"),
+            minsize=1,
+            maxsize=int(os.getenv("MYSQL_POOL_MAX", "2")),
+            autocommit=True,
+            charset="utf8mb4",
+        )
+        for attempt in range(1, 11):
+            try:
+                pool = await aiomysql.create_pool(**kwargs)
+                return cls(pool)
+            except (OSError, aiomysql.Error) as exc:
+                logger.warning("MySQL connect attempt %d/10 failed: %s", attempt, exc)
+                await asyncio.sleep(3)
+        raise RuntimeError("Could not connect to MySQL")
+
+    @contextlib.asynccontextmanager
+    async def _cursor(self):
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                yield cur
+
+    def _prepare(self, sql: str, args: tuple) -> tuple[str, tuple]:
+        sql = _rewrite_on_conflict(sql)
+        query, ordered = _translate(sql, args, "%s", escape_percent=True)
+        return query, tuple(_mysql_arg(value) for value in ordered)
+
+    async def apply_schema(self) -> None:
+        statements = _split_sql_statements(self._schema_path.read_text())
+        # MySQL warns when IF NOT EXISTS skips an existing table; expected here.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Warning)
+            async with self._cursor() as cur:
+                for statement in statements:
+                    await cur.execute(statement)
+
+    async def execute(self, sql: str, *args: Any) -> int:
+        query, ordered = self._prepare(sql, args)
+        async with self._cursor() as cur:
+            await cur.execute(query, ordered)
+            return max(cur.rowcount, 0)
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict]:
+        query, ordered = self._prepare(sql, args)
+        async with self._cursor() as cur:
+            await cur.execute(query, ordered)
+            rows = await cur.fetchall()
+            columns = [description[0] for description in (cur.description or ())]
+            return [_row_to_dict(columns, row) for row in rows]
+
+    async def fetchrow(self, sql: str, *args: Any) -> dict | None:
+        query, ordered = self._prepare(sql, args)
+        async with self._cursor() as cur:
+            await cur.execute(query, ordered)
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            columns = [description[0] for description in (cur.description or ())]
+            return _row_to_dict(columns, row)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        returning = _RETURNING_RE.search(sql)
+        if returning:
+            base = sql[: returning.start()].rstrip()
+            column = returning.group(1)
+            if _INSERT_RE.match(base):
+                query, ordered = self._prepare(base, args)
+                async with self._cursor() as cur:
+                    await cur.execute(query, ordered)
+                    return cur.lastrowid if cur.rowcount else None
+            delete = _DELETE_RE.match(base)
+            if delete:
+                table, where = delete.group(1), delete.group(2)
+                select_sql = f"SELECT {column} FROM {table} WHERE {where}"
+                select_query, select_args = self._prepare(select_sql, args)
+                delete_query, delete_args = self._prepare(base, args)
+                async with self._cursor() as cur:
+                    await cur.execute(select_query, select_args)
+                    row = await cur.fetchone()
+                    if row is None:
+                        return None
+                    value = row[0]
+                    await cur.execute(delete_query, delete_args)
+                    return value if cur.rowcount else None
+            raise ValueError(
+                f"RETURNING is not supported for this MySQL statement: {sql!r}"
+            )
+
+        query, ordered = self._prepare(sql, args)
+        async with self._cursor() as cur:
+            await cur.execute(query, ordered)
+            row = await cur.fetchone()
+            return row[0] if row is not None else None
+
+    async def close(self) -> None:
+        self._pool.close()
+        await self._pool.wait_closed()
+
+
 async def create_database() -> Database:
     """Create the backend selected by the DB_TYPE environment variable."""
     db_type = (os.getenv("DB_TYPE", "postgres").strip().lower() or "postgres")
@@ -179,6 +381,8 @@ async def create_database() -> Database:
     if db_type == "sqlite":
         path = os.getenv("SQLITE_PATH", "bot.db").strip() or "bot.db"
         return await SQLiteDatabase.connect(path)
+    if db_type == "mysql":
+        return await MySQLDatabase.connect()
     raise ValueError(
         f"Unsupported DB_TYPE {db_type!r}. Supported values: {', '.join(SUPPORTED_BACKENDS)}"
     )
