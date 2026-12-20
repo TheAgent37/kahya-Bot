@@ -1,3 +1,5 @@
+from __future__ import annotations  # field `regex` shadows the module inside the class body
+
 import logging
 import time
 from dataclasses import dataclass, field

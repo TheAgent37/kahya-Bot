@@ -310,6 +310,9 @@ async def main():
     # -- dynamic commands: basic actions
     out, _ = await say(bot, "!command add hello reply Hi {user} from {server}!", admin, a1)
     check("admin: !command add reply", out and "saved (reply)" in out[0] and "hello" in bot.db.cmds, out)
+    check("admin command is pinned to the admin's server", bot.db.cmds["hello"]["guild_id"] == G_A)
+    await say(bot, "!command add hello reply Hi {user} from {server}!", owner, a1)  # owner makes it global
+    check("owner can make a command global", bot.db.cmds["hello"]["guild_id"] is None)
     out, _ = await say(bot, "!hello", stranger, a2)
     check("anyone can run dynamic cmd; placeholders rendered", out == [f"Hi <@{STRANGER}> from Alpha!"], out)
     check("allowed_mentions disabled on reply", OUT[-1][2].get("allowed_mentions") is not None and not OUT[-1][2]["allowed_mentions"].everyone)
@@ -506,7 +509,7 @@ async def main():
     check("unknown role rejected", out and "couldn't find the role" in out[0], out)
     out, _ = await say(bot, "!command add badchan reply --channel <#777777777777777777> hi", admin, a1)
     check("unknown channel rejected", out and "couldn't find the channel" in out[0], out)
-    await say(bot, "!command add vault reply public now", admin, a1)
+    await say(bot, "!command add vault reply public now", owner, a1)
     check("re-add without flags clears restrictions", bot.db.cmds["vault"]["guild_id"] is None and not bot.db.cmds["vault"]["required_roles"])
     out, _ = await say(bot, "!vault", stranger, b1)
     check("cleared command is global again", out == ["public now"], out)
@@ -550,6 +553,19 @@ async def main():
     check("A admin can overwrite own server command", out and "saved" in out[0] and bot.db.cmds["localrules"]["reply_text"] == "changed by A", out)
     out, _ = await say(bot, "!command remove localrules", admin, a1)
     check("A admin can remove own server command", out and "removed" in out[0] and "localrules" not in bot.db.cmds and bot.get_command("localrules") is None, out)
+
+    # Admin commands added without flags are pinned to the admin's own server, so the
+    # admin can still edit/remove them (regression: they used to become global and locked).
+    out, _ = await say(bot, "!command add plaina reply first", admin, a1)
+    check("admin plain add is pinned to own server", out and "saved" in out[0] and bot.db.cmds["plaina"]["guild_id"] == G_A, out)
+    out, _ = await say(bot, "!command add plaina reply second", admin, a1)
+    check("admin can edit own plain command", out and "saved" in out[0] and bot.db.cmds["plaina"]["reply_text"] == "second", out)
+    out, _ = await say(bot, "!command add plaina reply hijack", admin, b1)
+    check("B admin cannot overwrite A's plain command", out and "already used by another server" in out[0] and bot.db.cmds["plaina"]["reply_text"] == "second", out)
+    out, _ = await say(bot, "!plaina", stranger, b1)
+    check("plain admin command does not run in other servers", out == [], out)
+    out, _ = await say(bot, "!command remove plaina", admin, a1)
+    check("admin can remove own plain command", out and "removed" in out[0] and "plaina" not in bot.db.cmds, out)
 
     out, _ = await say(bot, "!command add ownerover reply --server mine", admin, a1)
     out, _ = await say(bot, "!command add ownerover reply owner override", owner, b1)

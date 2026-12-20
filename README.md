@@ -90,7 +90,7 @@ Restriction flags go immediately after the action name and can be combined:
 - `--channel <#channel | id | "channel name">` — allowed channels (max 10 channels). Threads and category children match their parent channel.
 - `--server` — pin to the server where the command was added. Any restriction flag implies this.
 
-Any restriction locks the command to the server it was added in. Re-adding a command overwrites it, including clearing restrictions if no flags are passed.
+Any restriction locks the command to the server it was added in. Re-adding a command overwrites it, including clearing restrictions if no flags are passed. Only the bot owner can create a global (server-independent) command by passing no flags; commands added by other admins are always pinned to their own server.
 
 ## Commands
 

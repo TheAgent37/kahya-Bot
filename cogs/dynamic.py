@@ -150,13 +150,13 @@ class Dynamic(commands.Cog):
         if not self._is_free(name):
             await ctx.send(f"`{ctx.clean_prefix}{name}` conflicts with a built-in command.")
             return
+        is_owner = await ctx.bot.is_owner(ctx.author)
         existing = await self.bot.db.fetchrow(
             "SELECT guild_id FROM dynamic_commands WHERE name = $1", name
         )
-        if existing is not None and existing["guild_id"] != ctx.guild.id:
-            if not await ctx.bot.is_owner(ctx.author):
-                await ctx.send("That name is already used by another server.")
-                return
+        if existing is not None and existing["guild_id"] != ctx.guild.id and not is_owner:
+            await ctx.send("That name is already used by another server.")
+            return
         try:
             scope, args = await extract_flags(ctx, args)
             payload = await action_obj.parse(ctx, args)
@@ -164,7 +164,10 @@ class Dynamic(commands.Cog):
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
             return
 
-        guild_id = ctx.guild.id if scope.guild_bound else None
+        # Only the bot owner may create global commands. Other admins' commands are
+        # always pinned to their server, so they can still edit or remove them later
+        # (ownership is decided by guild_id).
+        guild_id = ctx.guild.id if (scope.guild_bound or not is_owner) else None
         await self.bot.db.execute(
             """
             INSERT INTO dynamic_commands

@@ -208,7 +208,7 @@ async def main():
                 "action_type": "reply",
                 "reply_text": "Hi {user} from {server}!",
                 "required_roles": [],
-                "guild_id": None,
+                "guild_id": G_A,  # non-owner admins can only create server-pinned commands
                 "channel_ids": [],
             },
             row,
