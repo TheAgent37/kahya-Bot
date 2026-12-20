@@ -1,0 +1,12 @@
+# Overlay for an existing PostgreSQL container on an external Docker network.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+services:
+  bot:
+    networks:
+      - default
+      - dbnet
+
+networks:
+  dbnet:
+    external: true
+    name: ${DB_NETWORK:?set DB_NETWORK in .env}

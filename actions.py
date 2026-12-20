@@ -22,9 +22,17 @@ DANGEROUS_PERMS = discord.Permissions(
     manage_channels=True,
     manage_messages=True,
     manage_webhooks=True,
+    manage_threads=True,
+    manage_nicknames=True,
+    manage_expressions=True,
+    manage_events=True,
+    view_audit_log=True,
     kick_members=True,
     ban_members=True,
     moderate_members=True,
+    mute_members=True,
+    deafen_members=True,
+    move_members=True,
     mention_everyone=True,
 )
 

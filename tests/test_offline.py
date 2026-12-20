@@ -4,7 +4,7 @@ Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
     python tests/test_offline.py
 It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
 """
-import asyncio, os, sys, time, traceback
+import asyncio, os, pathlib, sys, time, traceback
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
@@ -41,11 +41,20 @@ class FakeDM:
     async def send(self, content=None, **kw):
         OUT.append((self.id, content, kw)); return NS()
 
+class FakeRole:
+    def __init__(self, id, name, permissions=None):
+        self.id, self.name = id, name
+        self.permissions = permissions or discord.Permissions.none()
+        self.managed = False
+    def is_default(self): return False
+    def is_assignable(self): return True
+    def __ge__(self, other): return False
+
 class FakeGuild:
     def __init__(self, id, name):
         self.id, self.name = id, name
         self.me = NS(id=999, display_name="bot", top_role=NS())
-        self._roles = {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP")} if id == G_A else {}
+        self._roles = {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP Üye")} if id == G_A else {}
         self._channels = {}
     def get_role(self, i): return self._roles.get(i)
     def get_channel(self, i): return self._channels.get(i)
@@ -197,6 +206,8 @@ async def main():
     # -- built-ins
     out, logs = await say(bot, "!ping", user, a1)
     check("!ping replies with latency", out and "42 ms" in out[0], out)
+    out, _ = await say(bot, "!help", user, a1)
+    check("!help lists available commands", out and "ping" in str(out[0]).lower(), out)
     check("on_command logged INFO row", logs and logs[0] == ("INFO", "ping", USER), logs)
 
     # -- log retention task
@@ -357,6 +368,21 @@ async def main():
 
     out, _ = await say(bot, '!command add vipzone reply --role "Mod Team" --role <@&%d> vip stuff' % R_VIP, admin, a2)
     check("quoted role name resolves, 2 roles", bot.db.cmds["vipzone"]["required_roles"] == [R_MOD, R_VIP], bot.db.cmds.get("vipzone"))
+    out, _ = await say(bot, "!command add curly reply --role “VIP Üye” curly ok", admin, a2)
+    check("curly-quoted role name resolves", out and "saved" in out[0] and bot.db.cmds.get("curly", {}).get("required_roles") == [R_VIP], (out, bot.db.cmds.get("curly")))
+
+    missing_perms = [
+        p for p in (
+            "manage_threads", "manage_nicknames", "manage_expressions", "manage_events",
+            "view_audit_log", "mute_members", "deafen_members", "move_members",
+        )
+        if not getattr(actions_mod.DANGEROUS_PERMS, p)
+    ]
+    check("DANGEROUS_PERMS includes moderation permissions", not missing_perms, missing_perms)
+    dangerous_role = FakeRole(777777777777777701, "ThreadMod", discord.Permissions(manage_threads=True))
+    gA._roles[dangerous_role.id] = dangerous_role
+    out, _ = await say(bot, f"!command add badrole2 role <@&{dangerous_role.id}>", admin, a1)
+    check("role action rejects role with manage_threads", out and "moderation/admin" in out[0] and "badrole2" not in bot.db.cmds, (out, bot.db.cmds.get("badrole2")))
     out, _ = await say(bot, "!command add onlyhere reply --server 12345 digits stay in text", admin, a1)
     check("--server pins guild; numeric payload preserved", bot.db.cmds["onlyhere"]["guild_id"] == G_A and bot.db.cmds["onlyhere"]["reply_text"] == "12345 digits stay in text", bot.db.cmds.get("onlyhere"))
     out, _ = await say(bot, "!onlyhere", user, a2)
@@ -529,6 +555,21 @@ async def main():
     check("owner removes admin", out and "removed" in out[0] and ADMIN not in bot.db.admins, out)
     out, _ = await say(bot, "!command add late reply x", admin, a1)
     check("removed admin loses access immediately", out == [], out)
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    base_compose = (root / "docker-compose.yml").read_text()
+    pg_compose = (root / "docker-compose.postgres.yml").read_text()
+    my_compose = (root / "docker-compose.mysql.yml").read_text()
+    check(
+        "base compose mounts kahya-data and needs no DB_NETWORK",
+        "kahya-data:/data" in base_compose and "DB_NETWORK" not in base_compose,
+        base_compose,
+    )
+    check(
+        "postgres and mysql overlays join dbnet",
+        all("dbnet" in c and "DB_NETWORK" in c for c in (pg_compose, my_compose)),
+        (pg_compose, my_compose),
+    )
 
     fails = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
