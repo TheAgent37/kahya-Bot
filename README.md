@@ -6,7 +6,7 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 
 - **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
-- **Six action types** — `reply`, `embed`, `dm`, `react`, `random`, `role` toggle.
+- **Eight action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **Role-based bot administration** — the bot owner plus a DB-backed admin list manage content.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
@@ -29,7 +29,7 @@ cogs/
   admin.py        !admin add/remove/list — manages bot admins
   dynamic.py      !command add/remove/list/actions — runtime custom commands
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
-  utils.py        !ping, !botinfo, !clear
+  utils.py        !ping, !help, !botinfo, !clear
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
   test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
@@ -62,15 +62,19 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `reply` | `reply <text>` | Sends a plain message via the channel. |
 | `embed` | `embed <title> \| <description>` | Title is optional; description required; title max 256 chars. |
 | `dm` | `dm <text>` | DMs the invoking user. Replies with a hint if DMs are closed. |
+| `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. Targets are validated at creation (mentions or numeric IDs; bots rejected). Skips the invoker and bots; closed DMs count as failed. Commands only. |
+| `dmrole` | `dmrole <@role \| name \| id> \| <text>` | DMs every member with the role. Server-only, max 50 members; skips the invoker and bots; closed DMs count as failed. Commands only. |
 | `react` | `react <emoji> [emoji ...]` | 1–5 emojis; validated at creation time. |
 | `random` | `random <option 1> \| <option 2> \| ...` | At least 2 options. |
 | `role` | `role <@role \| name \| id>` | Toggles a role on the invoking user. Server-only. |
 
 Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
 
-Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds and `role` to once per 10 seconds, for both commands and triggers. A second call within the window returns `Try again in Ns.`.
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`.
 
-Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`.
+Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`. In `dmusers` and `dmrole`, placeholders are filled from the invoking user, not each recipient.
+
+`dmusers` and `dmrole` send one DM per recipient with a 1-second pause between sends, then reply with `Delivered: X, failed: Y`. Recipients who cannot be resolved (for example, users who left the server) and closed DMs count as failed without stopping the rest; bots and the invoking user are skipped. Both actions are rejected by `!trigger add`. `dmrole` requires the **Server Members Intent** to be enabled in the Discord Developer Portal (the bot enables it); without it role member lists are empty. Discord may rate-limit or restrict bots that send bulk DMs, so use these actions sparingly.
 
 `role` refuses to assign:
 
@@ -149,6 +153,7 @@ Patterns are limited to 100 characters. Limits and behavior:
 - Maximum 50 triggers per server.
 - Only the first matching trigger fires per message.
 - Messages that are real commands (e.g. `!ping`) do not fire triggers.
+- The `dmusers` and `dmrole` actions cannot be attached to triggers.
 
 Example:
 
@@ -163,7 +168,7 @@ Example:
 
 - Python 3.13 (Docker image uses `python:3.13-alpine`)
 - PostgreSQL (default backend), MySQL 8+/MariaDB, **or** SQLite (built into Python; `aiosqlite` is installed from `requirements.txt`)
-- A Discord bot token with the **Message Content** intent enabled in the Discord Developer Portal
+- A Discord bot token with the **Message Content** and **Server Members** intents enabled in the Discord Developer Portal (Server Members is required for `dmrole`)
 
 ### Environment variables
 
