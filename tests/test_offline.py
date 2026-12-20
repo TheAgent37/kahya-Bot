@@ -71,8 +71,18 @@ class FakeMessage:
 class FakePool:
     def __init__(self):
         self.cmds, self.trigs, self.admins, self.logs, self._tid = {}, {}, {}, [], 0
+        self.purged = []
+        self.fail_purge = False
+        self.closed = False
     @staticmethod
     def _n(s): return " ".join(s.split())
+    async def purge_logs(self, days):
+        self.purged.append(days)
+        if self.fail_purge:
+            raise RuntimeError("db down")
+        return 2
+    async def close(self):
+        self.closed = True
     async def execute(self, sql, *a):
         s = self._n(sql)
         if s.startswith("INSERT INTO bot_logs"): self.logs.append(a); return 1
@@ -188,6 +198,53 @@ async def main():
     out, logs = await say(bot, "!ping", user, a1)
     check("!ping replies with latency", out and "42 ms" in out[0], out)
     check("on_command logged INFO row", logs and logs[0] == ("INFO", "ping", USER), logs)
+
+    # -- log retention task
+    prev_retention = os.environ.get("LOG_RETENTION_DAYS")
+    try:
+        os.environ.pop("LOG_RETENTION_DAYS", None)
+        check("default log retention is 30 days", botmod._log_retention_days() == 30)
+        os.environ["LOG_RETENTION_DAYS"] = "0"
+        check("LOG_RETENTION_DAYS=0 disables cleanup", botmod._log_retention_days() == 0)
+        os.environ["LOG_RETENTION_DAYS"] = "7"
+        check("LOG_RETENTION_DAYS is parsed", botmod._log_retention_days() == 7)
+    finally:
+        if prev_retention is None:
+            os.environ.pop("LOG_RETENTION_DAYS", None)
+        else:
+            os.environ["LOG_RETENTION_DAYS"] = prev_retention
+
+    bot.log_retention_days = 7
+    bot.db.purged.clear()
+    await bot._purge_logs_loop.coro(bot)
+    check("purge loop calls db.purge_logs with configured days", bot.db.purged == [7], bot.db.purged)
+    bot.log_retention_days = 0
+    bot.db.purged.clear()
+    await bot._purge_logs_loop.coro(bot)
+    check("purge loop skips cleanup when retention is 0", bot.db.purged == [], bot.db.purged)
+    bot.log_retention_days = 30
+    bot.db.fail_purge = True
+    try:
+        await bot._purge_logs_loop.coro(bot)
+        survived = True
+    except Exception:
+        survived = False
+    bot.db.fail_purge = False
+    check("purge loop logs database errors without crashing", survived)
+
+    closer = botmod.Bot()
+    await closer._async_setup_hook()
+    closer.db = FakePool()
+    closer._purge_logs_loop.start()
+    await asyncio.sleep(0)
+    was_running = closer._purge_logs_loop.is_running()
+    await closer.close()
+    check(
+        "bot close stops the purge loop and closes the db",
+        was_running and not closer._purge_logs_loop.is_running() and closer.db.closed,
+        (was_running, closer._purge_logs_loop.is_running(), closer.db.closed),
+    )
+
     out, _ = await say(bot, "!botinfo", user, a1)
     check("!botinfo sends an embed with uptime+memory", out and isinstance(out[0], discord.Embed) and {f.name for f in out[0].fields} >= {"Uptime", "Memory"}, out)
 

@@ -172,6 +172,7 @@ Copy `.env.example` to `.env` and fill in the values:
 |---|---|---|
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
+| `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). |
@@ -277,11 +278,12 @@ All three schemas define the same tables:
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
 
-Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
+Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `purge_logs`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
 
 ## Logging & errors
 
 - Every command invocation is logged to `bot_logs` as `INFO`.
+- A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
 - Denied admin attempts are logged as `WARNING` and ignored silently.
 - User input errors (bad arguments, cooldowns, missing permissions) are logged as `WARNING` and answered with a short usage/error message.
 - Unexpected failures are logged as `ERROR` with a traceback and answered with a generic error message.

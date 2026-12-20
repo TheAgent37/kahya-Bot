@@ -34,6 +34,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 - Manages database connection via asyncpg
 - Sets up extensions/cogs on start
 - Handles logging for commands and errors
+- Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
 - Implements graceful shutdown
 
 ### Cog System
@@ -78,6 +79,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - command: TEXT
    - user_id: BIGINT
    - timestamp: TIMESTAMPTZ DEFAULT now()
+   - Older rows are purged daily via `Database.purge_logs(days)` based on `LOG_RETENTION_DAYS`
 
 4. **bot_admins** 
    - user_id: BIGINT PRIMARY KEY
