@@ -217,14 +217,34 @@ class Triggers(commands.Cog):
     @trigger_group.command(name="remove")
     @admin_only()
     async def remove(self, ctx: commands.Context, trigger_id: int) -> None:
-        """Remove a trigger by id (admins can remove triggers of any server)."""
-        guild_id = await self.bot.db.fetchval(
-            "DELETE FROM dynamic_triggers WHERE id = $1 RETURNING guild_id", trigger_id
-        )
-        if guild_id is None:
+        """Remove a trigger by id (admins: own server; bot owner: any server)."""
+        deleted_guild = None
+        if await ctx.bot.is_owner(ctx.author):
+            deleted_guild = await self.bot.db.fetchval(
+                "DELETE FROM dynamic_triggers WHERE id = $1 RETURNING guild_id", trigger_id
+            )
+        else:
+            if ctx.guild is not None:
+                # Guard server ownership in the DELETE itself so the check is atomic.
+                deleted_guild = await self.bot.db.fetchval(
+                    "DELETE FROM dynamic_triggers WHERE id = $1 AND guild_id = $2 "
+                    "RETURNING guild_id",
+                    trigger_id,
+                    ctx.guild.id,
+                )
+            if deleted_guild is None:
+                existing = await self.bot.db.fetchrow(
+                    "SELECT guild_id FROM dynamic_triggers WHERE id = $1", trigger_id
+                )
+                if existing is not None:
+                    await ctx.send("Only the bot owner can remove a trigger from another server.")
+                    return
+        if deleted_guild is None:
             await ctx.send(f"No trigger `#{trigger_id}`.")
             return
-        self._cache[guild_id] = [t for t in self._cache.get(guild_id, []) if t.id != trigger_id]
+        self._cache[deleted_guild] = [
+            t for t in self._cache.get(deleted_guild, []) if t.id != trigger_id
+        ]
         await ctx.send(f"Trigger `#{trigger_id}` removed.")
 
     @trigger_group.command(name="list")

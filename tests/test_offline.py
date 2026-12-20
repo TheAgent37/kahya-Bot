@@ -77,7 +77,12 @@ class FakePool:
             n, act, txt, roles, gid, ch = a
             self.cmds[n] = dict(name=n, action_type=act, reply_text=txt, required_roles=list(roles), guild_id=gid, channel_ids=list(ch))
             return 1
-        if s.startswith("DELETE FROM dynamic_commands"): return 1 if self.cmds.pop(a[0], None) is not None else 0
+        if s.startswith("DELETE FROM dynamic_commands"):
+            if len(a) == 2:
+                row = self.cmds.get(a[0])
+                if row is None or row["guild_id"] != a[1]:
+                    return 0
+            return 1 if self.cmds.pop(a[0], None) is not None else 0
         if s.startswith("INSERT INTO bot_admins"):
             if a[0] in self.admins: return 0
             self.admins[a[0]] = a[1]; return 1
@@ -97,6 +102,12 @@ class FakePool:
         s = self._n(sql)
         if s.startswith("SELECT action_type, reply_text FROM dynamic_commands WHERE name"):
             return self.cmds.get(a[0])
+        if s == "SELECT guild_id FROM dynamic_commands WHERE name = $1":
+            row = self.cmds.get(a[0])
+            return {"guild_id": row["guild_id"]} if row is not None else None
+        if s == "SELECT guild_id FROM dynamic_triggers WHERE id = $1":
+            row = self.trigs.get(a[0])
+            return {"guild_id": row["guild_id"]} if row is not None else None
         raise AssertionError("unhandled fetchrow: " + s)
     async def fetchval(self, sql, *a):
         s = self._n(sql)
@@ -106,6 +117,12 @@ class FakePool:
             self.trigs[self._tid] = dict(id=self._tid, guild_id=g, match_type=m, pattern=p, action_type=act, payload=pay, required_roles=list(roles), channel_ids=list(ch))
             return self._tid
         if s.startswith("DELETE FROM dynamic_triggers WHERE id"):
+            if "AND guild_id = $2" in s:
+                r = self.trigs.get(a[0])
+                if r is None or r["guild_id"] != a[1]:
+                    return None
+                self.trigs.pop(a[0])
+                return r["guild_id"]
             r = self.trigs.pop(a[0], None); return r["guild_id"] if r else None
         raise AssertionError("unhandled fetchval: " + s)
 
@@ -265,7 +282,7 @@ async def main():
     check("re-add without flags clears restrictions", bot.db.cmds["vault"]["guild_id"] is None and not bot.db.cmds["vault"]["required_roles"])
     out, _ = await say(bot, "!vault", stranger, b1)
     check("cleared command is global again", out == ["public now"], out)
-    await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
+    await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", owner, a1)
 
     # -- command list visibility + filters
     out, _ = await say(bot, "!command list", admin, a1)
@@ -285,13 +302,39 @@ async def main():
     out, _ = await say(bot, "!command list 123456789012345678", admin, a1)
     check("filter with no hits", out and "No custom commands" in out[0], out)
 
-    # -- remove
+    # -- remove + ownership
     out, _ = await say(bot, "!command remove hello", admin, a1)
-    check("remove deletes + unregisters", out and "removed" in out[0] and bot.get_command("hello") is None)
+    check("admin cannot remove a global command", out and "Only the bot owner" in out[0] and "hello" in bot.db.cmds, out)
+    out, _ = await say(bot, "!command remove hello", owner, a1)
+    check("owner removes global command + unregisters", out and "removed" in out[0] and bot.get_command("hello") is None, out)
     out, _ = await say(bot, "!hello", user, a1)
     check("removed command no longer exists", out == [], out)
     out, _ = await say(bot, "!command remove hello", admin, a1)
     check("remove unknown reports", out and "No custom command" in out[0], out)
+
+    out, _ = await say(bot, "!command add localrules reply --server only here", admin, a1)
+    check("A admin adds server command", out and "saved" in out[0] and bot.db.cmds["localrules"]["guild_id"] == G_A, out)
+    out, _ = await say(bot, "!command add localrules reply hijacked", admin, b1)
+    check("B admin cannot overwrite A command", out and "already used by another server" in out[0] and bot.db.cmds["localrules"]["reply_text"] == "only here" and bot.db.cmds["localrules"]["guild_id"] == G_A, out)
+    out, _ = await say(bot, "!command remove localrules", admin, b1)
+    check("B admin cannot remove A command", out and "Only the bot owner" in out[0] and "localrules" in bot.db.cmds, out)
+    out, _ = await say(bot, "!command add localrules reply --server changed by A", admin, a1)
+    check("A admin can overwrite own server command", out and "saved" in out[0] and bot.db.cmds["localrules"]["reply_text"] == "changed by A", out)
+    out, _ = await say(bot, "!command remove localrules", admin, a1)
+    check("A admin can remove own server command", out and "removed" in out[0] and "localrules" not in bot.db.cmds and bot.get_command("localrules") is None, out)
+
+    out, _ = await say(bot, "!command add ownerover reply --server mine", admin, a1)
+    out, _ = await say(bot, "!command add ownerover reply owner override", owner, b1)
+    check("owner can overwrite another server's command", out and "saved" in out[0] and bot.db.cmds["ownerover"]["reply_text"] == "owner override" and bot.db.cmds["ownerover"]["guild_id"] is None, out)
+    await say(bot, "!command remove ownerover", owner, b1)
+
+    out, _ = await say(bot, "!command add globalcmd reply global", owner, a1)
+    out, _ = await say(bot, "!command add globalcmd reply taken", admin, a1)
+    check("admin cannot overwrite a global command", out and "already used by another server" in out[0] and bot.db.cmds["globalcmd"]["reply_text"] == "global", out)
+    out, _ = await say(bot, "!command remove globalcmd", admin, a1)
+    check("admin cannot remove a global command", out and "Only the bot owner" in out[0] and "globalcmd" in bot.db.cmds, out)
+    out, _ = await say(bot, "!command remove globalcmd", owner, a1)
+    check("owner can remove a global command", out and "removed" in out[0] and "globalcmd" not in bot.db.cmds, out)
 
     # -- triggers
     out, _ = await say(bot, '!trigger add word "good morning" reply Morning {user}!', admin, a1)
@@ -362,8 +405,14 @@ async def main():
     check("trigger list filter by guild", out and "#3" in out[0] and "#1" not in out[0], out)
     out, _ = await say(bot, f"!trigger list {CH_A1}", admin, a1)
     check("trigger list filter by channel", out and "#2" in out[0] and "#3" not in out[0], out)
+    out, _ = await say(bot, "!trigger add contains temp reply tmp", admin, a1)
+    temp_id = max(bot.db.trigs)
+    out, _ = await say(bot, f"!trigger remove {temp_id}", admin, a1)
+    check("admin removes trigger of own server", out and "removed" in out[0] and temp_id not in bot.db.trigs, out)
     out, _ = await say(bot, "!trigger remove 3", admin, a1)
-    check("admin removes trigger of another server", out and "removed" in out[0] and 3 not in bot.db.trigs, out)
+    check("admin cannot remove trigger of another server", out and "Only the bot owner" in out[0] and 3 in bot.db.trigs, out)
+    out, _ = await say(bot, "!trigger remove 3", owner, a1)
+    check("owner removes trigger of another server", out and "removed" in out[0] and 3 not in bot.db.trigs, out)
     out, _ = await say(bot, "!trigger remove 99", admin, a1)
     check("remove unknown trigger", out and "No trigger" in out[0], out)
     out, _ = await say(bot, "!trigger", user, a1)

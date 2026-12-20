@@ -110,7 +110,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | `!command list [server/role/channel id]` | everyone | List custom commands. Non-admins see only global commands and those of the current server. |
 | `!command actions` | everyone | Show available actions, placeholders, and restriction flags. |
 
-Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot: adding a command with an existing name replaces it, including its scope.
+Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot. A server admin can replace or remove a command owned by their server; global commands and commands owned by another server can only be changed or removed by the bot owner. Replacing a command also replaces its scope.
 
 Examples:
 
@@ -129,7 +129,7 @@ Triggers respond to messages without a prefix. They always belong to the server 
 | Command | Access | Description |
 |---|---|---|
 | `!trigger add <match> <pattern> <action> [flags] <args>` | admin, server-only | Add a trigger. Supports `--role` / `--channel` restrictions. |
-| `!trigger remove <id>` | admin | Delete a trigger by ID (admins may remove triggers from any server). |
+| `!trigger remove <id>` | admin | Delete a trigger by ID (admins may remove their own server's triggers; the bot owner may remove any). |
 | `!trigger list [server/role/channel id]` | everyone | List triggers. Non-admins see only the current server's triggers. |
 
 Match types (all case-insensitive, checked against the first 500 characters of a message):
