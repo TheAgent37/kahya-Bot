@@ -50,6 +50,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)
    - Includes cooldown system to prevent spam
+4. **Utils Cog**: `!ping`, `!botinfo`, `!clear` (discord.py's default `!help` lists built-in and custom commands)
 
 ## Database Schema (schema.sql)
 

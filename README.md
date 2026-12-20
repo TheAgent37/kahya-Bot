@@ -29,7 +29,7 @@ cogs/
   admin.py        !admin add/remove/list — manages bot admins
   dynamic.py      !command add/remove/list/actions — runtime custom commands
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
-  utils.py        !ping, !help, !botinfo, !clear
+  utils.py        !ping, !botinfo, !clear (discord.py's default !help is also available)
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
   test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
