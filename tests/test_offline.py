@@ -4,7 +4,7 @@ Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
     python tests/test_offline.py
 It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
 """
-import asyncio, os, sys, traceback
+import asyncio, os, sys, time, traceback
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
@@ -320,6 +320,31 @@ async def main():
     out, _ = await say(bot, '!trigger add regex "^(hi|hey)$" random Hello | Howdy', admin, b1)
     out, _ = await say(bot, '!trigger add regex "([" reply x', admin, a1)
     check("invalid regex rejected", out and "Invalid regex" in out[0], out)
+    out, _ = await say(bot, '!trigger add regex "(a|aa)+$" reply x', admin, a1)
+    check("catastrophic regex rejected on add", out and "too slow" in out[0], out)
+
+    from cogs.triggers import Trigger, _compile
+
+    class _TimeoutRegex:
+        def search(self, text, timeout=None):
+            if timeout is None:
+                return True
+            raise TimeoutError
+
+    timed = Trigger(90, G_A, "regex", "x", "reply", "x", _TimeoutRegex())
+    check("regex timeout is caught as no match", timed.matches("anything") is False)
+
+    slow = Trigger(91, G_A, "regex", "(a+)+$", "reply", "x", _compile("regex", "(a+)+$"))
+    started = time.monotonic()
+    result = slow.matches("a" * 24 + "!")
+    elapsed = time.monotonic() - started
+    check("catastrophic regex finishes quickly", result is False and elapsed < 0.5, (result, elapsed))
+
+    started = time.monotonic()
+    result = slow.matches("a" * 30 + "!")
+    elapsed = time.monotonic() - started
+    check("catastrophic regex with 30 chars is under 1s", result is False and elapsed < 1.0, (result, elapsed))
+
     out, _ = await say(bot, "!trigger add bogus hi reply x", admin, a1)
     check("invalid match type rejected", out and "Match type" in out[0], out)
     out, _ = await say(bot, "!trigger add word hi reply x", stranger, a1)
@@ -367,6 +392,8 @@ async def main():
 
     fails = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
-    if fails: print("FAILED:", *fails, sep="\n  ")
+    if fails:
+        print("FAILED:", *fails, sep="\n  ")
+        sys.exit(1)
 
 asyncio.run(main())

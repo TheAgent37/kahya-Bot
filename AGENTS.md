@@ -124,6 +124,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Supports multiple pattern matching types:
   - contains, word, exact, starts, regex
 - Content scanning limited to first 500 characters
+- Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
 - Per-trigger per-channel cooldown (5 seconds)
 - Maximum 50 triggers per server
 
