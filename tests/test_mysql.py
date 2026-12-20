@@ -396,6 +396,27 @@ async def test_mysql_queries():
         (value, pool.queries[before:]),
     )
 
+    pool.queue(rows=[(55,)], description=[("guild_id", 8, None, None, None, None, None)])
+    pool.queue(rowcount=1)
+    value = await database.fetchval(
+        "DELETE FROM dynamic_triggers WHERE id = $1 AND guild_id = $2 RETURNING guild_id",
+        3,
+        55,
+    )
+    select_sql, select_args = pool.queries[-2]
+    delete_sql, delete_args = pool.queries[-1]
+    check(
+        "mysql guarded DELETE RETURNING keeps both placeholders",
+        value == 55
+        and select_sql
+        == "SELECT guild_id FROM dynamic_triggers WHERE id = %s AND guild_id = %s"
+        and select_args == (3, 55)
+        and delete_sql
+        == "DELETE FROM dynamic_triggers WHERE id = %s AND guild_id = %s"
+        and delete_args == (3, 55),
+        (value, select_sql, select_args, delete_sql, delete_args),
+    )
+
     await database.close()
     check("mysql close closes and waits for the pool", pool.closed and pool.waited)
 

@@ -235,6 +235,26 @@ async def main():
         out = await say(bot, "!vault", user, a1)
         check("scoped command tells user about missing role", out and "role" in out[0], out)
 
+        # -- per-server command ownership
+        out = await say(bot, "!command add local reply --server only here", admin, a1)
+        check("local command added", out and "saved" in out[0], out)
+        out = await say(bot, "!command add local reply hijacked", admin, b1)
+        check("other server admin cannot overwrite", out and "already used" in out[0], out)
+        out = await say(bot, "!command remove local", admin, b1)
+        check("other server admin cannot remove", out and "Only the bot owner" in out[0], out)
+        row = await bot.db.fetchrow(
+            "SELECT reply_text, guild_id FROM dynamic_commands WHERE name = $1", "local"
+        )
+        check(
+            "ownership block leaves row intact",
+            row == {"reply_text": "only here", "guild_id": G_A},
+            row,
+        )
+        out = await say(bot, "!command add local reply --server owner override", owner, b1)
+        check("owner can overwrite server command", out and "saved" in out[0], out)
+        out = await say(bot, "!command remove local", admin, b1)
+        check("new owning server admin can remove", out and "removed" in out[0], out)
+
         # unauthorized attempt stays silent and is logged
         out = await say(bot, "!command add nope reply x", user, a1)
         check("stranger management attempt is silent", out == [], out)
@@ -297,6 +317,20 @@ async def main():
             mod_msg.add_reaction.await_count == 1 and user_msg.add_reaction.await_count == 0,
             (mod_msg.add_reaction.await_count, user_msg.add_reaction.await_count),
         )
+
+        # -- trigger removal ownership
+        out = await say(bot, "!trigger add contains scratch reply scratch", admin, a1)
+        scratch_id = int(out[0].split("#")[1].split("`")[0])
+        out = await say(bot, f"!trigger remove {scratch_id}", admin, a1)
+        check("admin removes own-server trigger", out and "removed" in out[0], out)
+        out = await say(bot, "!trigger add contains other reply other", admin, b1)
+        other_id = int(out[0].split("#")[1].split("`")[0])
+        out = await say(bot, f"!trigger remove {other_id}", admin, a1)
+        check("admin cannot remove other-server trigger", out and "Only the bot owner" in out[0], out)
+        row = await bot.db.fetchrow("SELECT guild_id FROM dynamic_triggers WHERE id = $1", other_id)
+        check("other-server trigger still exists", row == {"guild_id": G_B}, row)
+        out = await say(bot, f"!trigger remove {other_id}", owner, a1)
+        check("owner removes other-server trigger", out and "removed" in out[0], out)
 
         # -- clear
         out = await say(bot, "!clear 5", admin, a1)

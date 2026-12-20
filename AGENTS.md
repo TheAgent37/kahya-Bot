@@ -119,6 +119,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Commands are dynamically registered at runtime from database entries
 - Uses discord.py command framework with custom checks
 - Implements scope validation during command execution  
+- Server admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
 
 ### Trigger Matching
 - Supports multiple pattern matching types:
@@ -127,6 +128,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
 - Per-trigger per-channel cooldown (5 seconds)
 - Maximum 50 triggers per server
+- Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
 
 ### Security
 - Role permission validation for sensitive actions
