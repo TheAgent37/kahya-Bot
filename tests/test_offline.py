@@ -105,6 +105,14 @@ class FakePool:
                 if row is None or row["guild_id"] != a[1]:
                     return 0
             return 1 if self.cmds.pop(a[0], None) is not None else 0
+        if s.startswith("DELETE FROM dynamic_triggers"):
+            if "AND guild_id = $2" in s:
+                r = self.trigs.get(a[0])
+                if r is None or r["guild_id"] != a[1]:
+                    return 0
+                self.trigs.pop(a[0])
+                return 1
+            return 1 if self.trigs.pop(a[0], None) is not None else 0
         if s.startswith("INSERT INTO bot_admins"):
             if a[0] in self.admins: return 0
             self.admins[a[0]] = a[1]; return 1

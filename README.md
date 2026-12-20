@@ -278,7 +278,7 @@ Three backends are available, selected by `DB_TYPE`:
 
 - **PostgreSQL** (default) — uses `asyncpg` and `schema.sql`. Applied automatically at every startup; idempotent (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`).
 - **SQLite** — uses `aiosqlite` and `schema_sqlite.sql`. Data lives in the single file at `SQLITE_PATH` (default `bot.db`), created automatically. List columns are stored as JSON text; the schema is applied at startup and is idempotent.
-- **MySQL / MariaDB** — uses `aiomysql` and `schema_mysql.sql` with InnoDB/`utf8mb4` tables. Lists are stored in `JSON` columns, and the schema (`CREATE TABLE IF NOT EXISTS`) is applied at startup. The bot translates PostgreSQL-style `ON CONFLICT` clauses to `ON DUPLICATE KEY UPDATE`, uses `lastrowid` for inserted trigger IDs, and emulates `DELETE ... RETURNING` with a lookup before the delete.
+- **MySQL / MariaDB** — uses `aiomysql` and `schema_mysql.sql` with InnoDB/`utf8mb4` tables. Lists are stored in `JSON` columns, and the schema (`CREATE TABLE IF NOT EXISTS`) is applied at startup. The bot translates PostgreSQL-style `ON CONFLICT` clauses to `ON DUPLICATE KEY UPDATE`, uses `lastrowid` for inserted trigger IDs, and emulates `DELETE ... RETURNING` with a lookup before the delete (the cogs use plain guarded `DELETE` statements with row counts instead).
 
 All three schemas define the same tables:
 
