@@ -9,7 +9,7 @@ from actions import ActionError
 MAX_ROLES = 5
 MAX_CHANNELS = 10
 
-_TOKEN = r'<@&\d+>|<#\d+>|\d+|"[^"]+"'
+_TOKEN = r'<@&\d+>|<#\d+>|\d+|["“][^"“”]+["”]'
 _FLAG_RE = re.compile(rf"^\s*--(?:(roles?|channels?)\s+({_TOKEN})|(server))(?=\s|$)\s*")
 _BAD_FLAG_RE = re.compile(r"^\s*--(?:roles?|channels?)(?=\s|$)")
 _ID_RE = re.compile(r"\d{15,20}")
@@ -45,7 +45,7 @@ async def extract_flags(ctx: commands.Context, text: str) -> tuple[Scope, str]:
         if server:
             scope.server = True
         elif kind.startswith("role"):
-            token = token.strip('"')
+            token = token.strip('"“”')
             try:
                 role = await commands.RoleConverter().convert(ctx, token)
             except commands.BadArgument:
@@ -55,7 +55,7 @@ async def extract_flags(ctx: commands.Context, text: str) -> tuple[Scope, str]:
             if len(scope.role_ids) > MAX_ROLES:
                 raise ActionError(f"You can restrict to at most {MAX_ROLES} roles.")
         else:
-            token = token.strip('"')
+            token = token.strip('"“”')
             try:
                 channel = await commands.GuildChannelConverter().convert(ctx, token)
             except commands.BadArgument:

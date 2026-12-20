@@ -102,8 +102,11 @@ class Dynamic(commands.Cog):
         if name in self._registered:
             self.bot.remove_command(name)
         self._scopes[name] = CommandScope(guild_id, set(role_ids), set(channel_ids))
+        callback = commands.cooldown(1, 3.0, commands.BucketType.user)(
+            self._make_callback(name)
+        )
         cmd = commands.Command(
-            self._make_callback(name),
+            callback,
             name=name,
             help="Custom command.",
             extras={"dynamic": True},
@@ -147,6 +150,13 @@ class Dynamic(commands.Cog):
         if not self._is_free(name):
             await ctx.send(f"`{ctx.clean_prefix}{name}` conflicts with a built-in command.")
             return
+        is_owner = await ctx.bot.is_owner(ctx.author)
+        existing = await self.bot.db.fetchrow(
+            "SELECT guild_id FROM dynamic_commands WHERE name = $1", name
+        )
+        if existing is not None and existing["guild_id"] != ctx.guild.id and not is_owner:
+            await ctx.send("That name is already used by another server.")
+            return
         try:
             scope, args = await extract_flags(ctx, args)
             payload = await action_obj.parse(ctx, args)
@@ -154,7 +164,10 @@ class Dynamic(commands.Cog):
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
             return
 
-        guild_id = ctx.guild.id if scope.guild_bound else None
+        # Only the bot owner may create global commands. Other admins' commands are
+        # always pinned to their server, so they can still edit or remove them later
+        # (ownership is decided by guild_id).
+        guild_id = ctx.guild.id if (scope.guild_bound or not is_owner) else None
         await self.bot.db.execute(
             """
             INSERT INTO dynamic_commands
@@ -183,14 +196,32 @@ class Dynamic(commands.Cog):
     async def remove(self, ctx: commands.Context, name: str) -> None:
         """Remove a custom command."""
         name = name.lower().lstrip("!")
-        result = await self.bot.db.execute(
-            "DELETE FROM dynamic_commands WHERE name = $1", name
-        )
-        self._unregister(name)
+        if await ctx.bot.is_owner(ctx.author):
+            result = await self.bot.db.execute(
+                "DELETE FROM dynamic_commands WHERE name = $1", name
+            )
+        else:
+            # Guard ownership in the DELETE itself so the check is atomic.
+            result = await self.bot.db.execute(
+                "DELETE FROM dynamic_commands WHERE name = $1 AND guild_id = $2",
+                name,
+                ctx.guild.id,
+            )
+            if result == 0:
+                existing = await self.bot.db.fetchrow(
+                    "SELECT guild_id FROM dynamic_commands WHERE name = $1", name
+                )
+                if existing is not None:
+                    await ctx.send(
+                        "Only the bot owner can remove a global command or "
+                        "another server's command."
+                    )
+                    return
         if result == 0:
             await ctx.send(f"No custom command named `{ctx.clean_prefix}{name}`.")
-        else:
-            await ctx.send(f"Command `{ctx.clean_prefix}{name}` removed.")
+            return
+        self._unregister(name)
+        await ctx.send(f"Command `{ctx.clean_prefix}{name}` removed.")
 
     @command_group.command(name="list")
     async def list_(self, ctx: commands.Context, target: Optional[str] = None) -> None:

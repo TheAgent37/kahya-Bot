@@ -38,6 +38,7 @@ class FakePgPool:
         self.value = None
         self.closed = False
         self.schema_sql = None
+        self.queries = []
         self.conn = FakePgConn(self)
 
     def acquire(self):
@@ -53,6 +54,7 @@ class FakePgPool:
         return CM()
 
     async def execute(self, sql, *args):
+        self.queries.append((sql, args))
         return self.status.get(sql, "INSERT 0 1")
 
     async def fetch(self, sql, *args):
@@ -206,6 +208,37 @@ async def test_sqlite():
             log,
         )
 
+        await db.execute(
+            "INSERT INTO bot_logs (level, command, user_id, timestamp) "
+            "VALUES ($1, $2, $3, datetime('now', '-40 days'))",
+            "INFO",
+            "oldcmd",
+            10,
+        )
+        await db.execute(
+            "INSERT INTO bot_logs (level, command, user_id, timestamp) "
+            "VALUES ($1, $2, $3, datetime('now', '-5 days'))",
+            "INFO",
+            "recentcmd",
+            10,
+        )
+        zero = await db.purge_logs(0)
+        count_after_zero = await db.fetchval("SELECT COUNT(*) FROM bot_logs")
+        check(
+            "sqlite purge_logs(0) deletes nothing",
+            zero == 0 and count_after_zero == 3,
+            (zero, count_after_zero),
+        )
+        removed = await db.purge_logs(30)
+        remaining = [
+            r["command"] for r in await db.fetch("SELECT command FROM bot_logs ORDER BY id")
+        ]
+        check(
+            "sqlite purge_logs deletes only rows older than N days",
+            removed == 1 and remaining == ["ping", "recentcmd"],
+            (removed, remaining),
+        )
+
         await db.close()
         db2 = await create_database()
         await db2.apply_schema()
@@ -273,6 +306,25 @@ async def test_postgres_wrapper():
         check("postgres fetchrow returns None when missing", await db.fetchrow("x") is None)
         pool.value = 42
         check("postgres fetchval returns value", await db.fetchval("x") == 42)
+
+        purge_sql = (
+            "DELETE FROM bot_logs WHERE timestamp < now() - make_interval(days => $1)"
+        )
+        pool.status[purge_sql] = "DELETE 2"
+        n = await db.purge_logs(30)
+        sql, args = pool.queries[-1]
+        check(
+            "postgres purge_logs deletes rows older than N days",
+            n == 2 and sql == purge_sql and args == (30,),
+            (n, sql, args),
+        )
+        before = len(pool.queries)
+        n0 = await db.purge_logs(0)
+        check(
+            "postgres purge_logs(0) is a no-op",
+            n0 == 0 and len(pool.queries) == before,
+            (n0, pool.queries[before:]),
+        )
 
         await db.close()
         check("postgres close closes pool", pool.closed)

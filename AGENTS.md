@@ -2,7 +2,7 @@
 
 ## Project Structure Overview
 
-This is a Python-based Discord bot built with `discord.py` that supports dynamic command creation and automatic message response triggers. The project uses PostgreSQL for data persistence.
+This is a Python-based Discord bot built with `discord.py` that supports dynamic command creation and automatic message response triggers. The project stores data in PostgreSQL, MySQL/MariaDB, or SQLite (selected with `DB_TYPE`).
 
 ### Core Files and Directories
 
@@ -20,7 +20,9 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 │   ├── triggers.py        # Message trigger system
 │   └── utils.py           # Utility functions
 ├── Dockerfile              # Container configuration
-├── docker-compose.yml      # Deployment orchestration
+├── docker-compose.yml      # SQLite base compose file with /data volume
+├── docker-compose.postgres.yml  # Overlay joining the external dbnet network
+├── docker-compose.mysql.yml     # Overlay joining the external dbnet network
 ├── .env.example            # Environment variable template
 └── requirements.txt       # Python dependencies
 ```
@@ -30,10 +32,11 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ### Bot Class (bot.py)
 
 The main `Bot` class extends `discord.ext.commands.Bot` and:
-- Initializes with Discord intents
-- Manages database connection via asyncpg
+- Initializes with Discord intents (`message_content` and `members` enabled; `members` is needed for `dmrole`)
+- Manages the database backend selected by `DB_TYPE` (PostgreSQL, MySQL, or SQLite)
 - Sets up extensions/cogs on start
 - Handles logging for commands and errors
+- Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
 - Implements graceful shutdown
 
 ### Cog System
@@ -47,6 +50,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)
    - Includes cooldown system to prevent spam
+4. **Utils Cog**: `!ping`, `!botinfo`, `!clear` (discord.py's default `!help` lists built-in and custom commands)
 
 ## Database Schema (schema.sql)
 
@@ -78,6 +82,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - command: TEXT
    - user_id: BIGINT
    - timestamp: TIMESTAMPTZ DEFAULT now()
+   - Older rows are purged daily via `Database.purge_logs(days)` based on `LOG_RETENTION_DAYS`
 
 4. **bot_admins** 
    - user_id: BIGINT PRIMARY KEY
@@ -91,9 +96,13 @@ Actions define what happens when commands or triggers are executed:
 - **ReplyAction**: Send a message to channel
 - **EmbedAction**: Create and send an embed message  
 - **DmAction**: Send a direct message to user
+- **DmUsersAction**: DM up to 25 listed users (commands only; bot targets rejected at parse, self/bots skipped at run)
+- **DmRoleAction**: DM members of a role (commands only; max 50 members; resolves role at parse, members at run via `guild.get_role(id).members`)
 - **ReactAction**: Add reactions to triggering message
 - **RandomAction**: Choose random option from list
 - **RoleAction**: Toggle a role for the user (with permission checks)
+
+Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message.
 
 ## Authorization System (checks.py)
 
@@ -108,7 +117,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Role permissions
 - Channel restrictions  
 - Server-specific limitations
-- Flag parsing from command arguments:
+- Flag parsing from command arguments (accepts ASCII `"..."` and curly `“...”` quotes):
   - `--role @Role` 
   - `--channel #chan`
   - `--server`
@@ -119,13 +128,19 @@ Handles restrictions on where and who can use commands/triggers:
 - Commands are dynamically registered at runtime from database entries
 - Uses discord.py command framework with custom checks
 - Implements scope validation during command execution  
+- Server admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
+- Commands added by non-owner admins are always stored with their server's `guild_id`; only the bot owner can create a global (`guild_id` NULL) command
+- Dynamic command callbacks have a 3-second per-user cooldown; `dm`, `dmusers`, `dmrole`, and `role` actions additionally enforce per-user cooldowns (`ACTION_COOLDOWNS` in `actions.py`: 30 s, 120 s, 120 s, 10 s)
 
 ### Trigger Matching
 - Supports multiple pattern matching types:
   - contains, word, exact, starts, regex
 - Content scanning limited to first 500 characters
+- Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
 - Per-trigger per-channel cooldown (5 seconds)
 - Maximum 50 triggers per server
+- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`) are rejected by `!trigger add` and skipped by the message listener
+- Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
 
 ### Security
 - Role permission validation for sensitive actions
@@ -138,15 +153,18 @@ Handles restrictions on where and who can use commands/triggers:
 ### Required Variables (.env)
 - `DISCORD_TOKEN`: Discord bot token
 - Database connection parameters: host, port, user, password, database name 
+- `DB_TYPE`: `postgres` (default), `sqlite`, or `mysql`
+- Discord Developer Portal intents: Message Content (required) and Server Members (required for `dmrole`)
+- `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
 - Optional proxy settings for Discord API calls
-- Owner IDs for multi-owner setups  
+- Owner IDs for multi-owner setups (empty falls back to the Discord application owner/team)
 - Command prefix configuration
 
 ### Deployment
 - Containerized with Docker (Python 3.13 Alpine)
 - Runs as non-root `botuser` account
-- Uses PostgreSQL connection pooling with configurable limits
-- External network dependency on existing Postgres container
+- Uses PostgreSQL, MySQL, or SQLite (selected by `DB_TYPE`)
+- `docker-compose.yml` is the SQLite base with a `kahya-data:/data` volume; `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
 
 ## Extension Points
 

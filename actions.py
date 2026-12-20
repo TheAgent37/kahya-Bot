@@ -3,14 +3,20 @@
 Each action validates its arguments once when a command/trigger is created
 (`parse`) and executes against a `discord.Message` later (`run`).
 """
+import asyncio
+import math
 import random
 import re
+import time
 
 import discord
 from discord.ext import commands
 
 NO_MENTIONS = discord.AllowedMentions.none()
 MAX_TEXT = 2000
+MAX_BULK_USERS = 25
+MAX_ROLE_DM_MEMBERS = 50
+BULK_DM_DELAY = 1.0     # seconds between direct messages in bulk actions
 
 # Roles with any of these permissions can never be handed out by a custom action.
 DANGEROUS_PERMS = discord.Permissions(
@@ -20,13 +26,31 @@ DANGEROUS_PERMS = discord.Permissions(
     manage_channels=True,
     manage_messages=True,
     manage_webhooks=True,
+    manage_threads=True,
+    manage_nicknames=True,
+    manage_expressions=True,
+    manage_events=True,
+    view_audit_log=True,
     kick_members=True,
     ban_members=True,
     moderate_members=True,
+    mute_members=True,
+    deafen_members=True,
+    move_members=True,
     mention_everyone=True,
 )
 
 _TOKEN_RE = re.compile(r"\{(user|username|server|channel)\}")
+
+# Per-user limits for actions with visible side effects, in seconds.
+ACTION_COOLDOWNS: dict[str, float] = {
+    "dm": 30.0,
+    "dmusers": 120.0,
+    "dmrole": 120.0,
+    "role": 10.0,
+}
+MAX_COOLDOWN_ENTRIES = 5000
+_last_action_run: dict[tuple[int, str], float] = {}
 
 
 class ActionError(Exception):
@@ -53,6 +77,26 @@ class Action:
     name = ""
     usage = ""
     description = ""
+    allow_in_triggers = True
+
+    def check_cooldown(self, message: discord.Message) -> None:
+        """Enforce the per-user cooldown for this action, if one is configured."""
+        seconds = ACTION_COOLDOWNS.get(self.name)
+        if not seconds:
+            return
+        key = (message.author.id, self.name)
+        now = time.monotonic()
+        last = _last_action_run.get(key)
+        if last is not None and now - last < seconds:
+            remaining = max(1, math.ceil(seconds - (now - last)))
+            raise ActionError(f"Try again in {remaining}s.")
+        if len(_last_action_run) >= MAX_COOLDOWN_ENTRIES:
+            cutoff = now - max(ACTION_COOLDOWNS.values())
+            for stale in [k for k, t in _last_action_run.items() if t <= cutoff]:
+                del _last_action_run[stale]
+            if len(_last_action_run) >= MAX_COOLDOWN_ENTRIES:
+                _last_action_run.clear()
+        _last_action_run[key] = now
 
     async def parse(self, ctx: commands.Context, arg: str) -> str:
         """Validate raw arguments and return the payload string to store."""
@@ -113,10 +157,159 @@ class DmAction(Action):
     description = "Send the text to the user in a DM."
 
     async def run(self, message, payload):
+        self.check_cooldown(message)
         try:
             await message.author.send(render(payload, message))
         except discord.HTTPException:
             await _send(message, "I couldn't DM you. Check your privacy settings.")
+
+
+def _split_bulk_args(arg: str, usage: str) -> tuple[str, str]:
+    """Split `<targets> | <text>` and validate the common bulk-DM rules."""
+    arg = arg.strip()
+    if not arg:
+        raise ActionError(f"Usage: `{usage}`")
+    targets, sep, text = arg.partition("|")
+    targets, text = targets.strip(), text.strip()
+    if not sep or not targets or not text:
+        raise ActionError(f"Usage: `{usage}`")
+    if len(text) > MAX_TEXT:
+        raise ActionError(f"Text is limited to {MAX_TEXT} characters.")
+    return targets, text
+
+
+def _parse_user_token(token: str) -> int:
+    """Accept a mention or numeric user ID and return the integer ID."""
+    raw = token.strip()
+    if raw.startswith("<@") and raw.endswith(">"):
+        raw = raw[2:-1]
+        if raw.startswith("!"):
+            raw = raw[1:]
+    if not raw.isascii() or not raw.isdigit():
+        raise ActionError(f"Invalid user ID or mention: `{token}`")
+    uid = int(raw)
+    if not 0 < uid < 2**63:
+        raise ActionError(f"Invalid user ID: `{uid}`")
+    return uid
+
+
+def _is_bot_target(ctx: commands.Context, uid: int) -> bool:
+    """Check cached guild members first, then the global user cache."""
+    guild = ctx.guild
+    if guild is not None:
+        member = guild.get_member(uid)
+        if member is not None:
+            return bool(getattr(member, "bot", False))
+    get_user = getattr(ctx.bot, "get_user", None)
+    user = get_user(uid) if get_user is not None else None
+    return bool(getattr(user, "bot", False))
+
+
+async def _send_bulk_dm(message, members: list, text: str, failed: int = 0) -> None:
+    """Send one rendered message to each member, pausing between sends."""
+    content = render(text, message)
+    delivered = 0
+    for index, member in enumerate(members):
+        if index:
+            await asyncio.sleep(BULK_DM_DELAY)
+        try:
+            await member.send(content, allowed_mentions=NO_MENTIONS)
+            delivered += 1
+        except discord.HTTPException:
+            failed += 1  # closed DMs and missing permissions are skipped
+    await _send(message, f"Delivered: {delivered}, failed: {failed}")
+
+
+class DmUsersAction(Action):
+    name = "dmusers"
+    usage = "dmusers <@user | id ...> | <text>"
+    description = "DM up to 25 users (one message each)."
+    allow_in_triggers = False
+
+    async def parse(self, ctx, arg):
+        targets, text = _split_bulk_args(arg, self.usage)
+        tokens = targets.split()
+        if len(tokens) > MAX_BULK_USERS:
+            raise ActionError(f"`dmusers` takes at most {MAX_BULK_USERS} users.")
+        ids = []
+        for token in tokens:
+            uid = _parse_user_token(token)
+            if _is_bot_target(ctx, uid):
+                raise ActionError("Bots can't be DM targets.")
+            if uid not in ids:
+                ids.append(uid)
+        return ",".join(str(uid) for uid in ids) + "|" + text
+
+    async def run(self, message, payload):
+        self.check_cooldown(message)
+        ids_part, sep, text = payload.partition("|")
+        if not sep or not ids_part.strip() or not text:
+            raise ActionError("Invalid dmusers payload.")
+        guild = message.guild
+        if guild is None:
+            raise ActionError("This only works in a server.")
+        members = []
+        failed = 0
+        seen = set()
+        for part in ids_part.split(","):
+            part = part.strip()
+            if not part.isascii() or not part.isdigit():
+                continue
+            uid = int(part)
+            if uid in seen or uid == message.author.id:
+                continue
+            seen.add(uid)
+            member = guild.get_member(uid)
+            if member is None:
+                failed += 1
+                continue
+            if getattr(member, "bot", False):
+                continue
+            members.append(member)
+        await _send_bulk_dm(message, members, text, failed)
+
+
+class DmRoleAction(Action):
+    name = "dmrole"
+    usage = "dmrole <@role | role name | role id> | <text>"
+    description = "DM every member with a role (max 50 members)."
+    allow_in_triggers = False
+
+    async def parse(self, ctx, arg):
+        target, text = _split_bulk_args(arg, self.usage)
+        if ctx.guild is None:
+            raise ActionError("Role actions only work in a server.")
+        target = target.strip().strip('"“”')
+        try:
+            role = await commands.RoleConverter().convert(ctx, target)
+        except commands.BadArgument:
+            raise ActionError("I couldn't find that role.") from None
+        return f"{role.id}|{text}"
+
+    async def run(self, message, payload):
+        self.check_cooldown(message)
+        role_part, sep, text = payload.partition("|")
+        role_part = role_part.strip()
+        if not sep or not text or not role_part.isascii() or not role_part.isdigit():
+            raise ActionError("Invalid dmrole payload.")
+        guild = message.guild
+        if guild is None:
+            raise ActionError("This only works in a server.")
+        role = guild.get_role(int(role_part))
+        if role is None:
+            raise ActionError("That role no longer exists.")
+        members = list(role.members)
+        if len(members) > MAX_ROLE_DM_MEMBERS:
+            raise ActionError(
+                f"That role has too many members ({len(members)}); "
+                f"the limit is {MAX_ROLE_DM_MEMBERS}."
+            )
+        targets = [
+            member
+            for member in members
+            if member.id != message.author.id and not getattr(member, "bot", False)
+        ]
+        await _send_bulk_dm(message, targets, text)
 
 
 class ReactAction(Action):
@@ -188,6 +381,7 @@ class RoleAction(Action):
         return str(role.id)
 
     async def run(self, message, payload):
+        self.check_cooldown(message)
         guild = message.guild
         if guild is None:
             raise ActionError("This only works in a server.")
@@ -210,13 +404,23 @@ class RoleAction(Action):
 
 ACTIONS: dict[str, Action] = {
     a.name: a
-    for a in (ReplyAction(), EmbedAction(), DmAction(), ReactAction(), RandomAction(), RoleAction())
+    for a in (
+        ReplyAction(),
+        EmbedAction(),
+        DmAction(),
+        DmUsersAction(),
+        DmRoleAction(),
+        ReactAction(),
+        RandomAction(),
+        RoleAction(),
+    )
 }
 
 
 def describe_actions() -> str:
     lines = [f"`{a.usage}` - {a.description}" for a in ACTIONS.values()]
-    lines.append("Placeholders: `{user}` `{username}` `{server}` `{channel}`")
+    lines.append("Placeholders: `{user}` `{username}` `{server}` `{channel}` (filled for the invoking user).")
+    lines.append("`dmusers` and `dmrole` work only in custom commands, not in triggers.")
     lines.append(
         "Restrictions go right after the action name and can be combined: "
         "`--role @Role` (any one role is enough), `--channel #channel`, `--server`. "

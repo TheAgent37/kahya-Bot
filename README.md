@@ -6,7 +6,7 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 
 - **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
-- **Six action types** — `reply`, `embed`, `dm`, `react`, `random`, `role` toggle.
+- **Eight action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **Role-based bot administration** — the bot owner plus a DB-backed admin list manage content.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
@@ -29,7 +29,7 @@ cogs/
   admin.py        !admin add/remove/list — manages bot admins
   dynamic.py      !command add/remove/list/actions — runtime custom commands
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
-  utils.py        !ping, !botinfo, !clear
+  utils.py        !ping, !botinfo, !clear (discord.py's default !help is also available)
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
   test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
@@ -62,18 +62,24 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `reply` | `reply <text>` | Sends a plain message via the channel. |
 | `embed` | `embed <title> \| <description>` | Title is optional; description required; title max 256 chars. |
 | `dm` | `dm <text>` | DMs the invoking user. Replies with a hint if DMs are closed. |
+| `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. Targets are validated at creation (mentions or numeric IDs; bots rejected). Skips the invoker and bots; closed DMs count as failed. Commands only. |
+| `dmrole` | `dmrole <@role \| name \| id> \| <text>` | DMs every member with the role. Server-only, max 50 members; skips the invoker and bots; closed DMs count as failed. Commands only. |
 | `react` | `react <emoji> [emoji ...]` | 1–5 emojis; validated at creation time. |
 | `random` | `random <option 1> \| <option 2> \| ...` | At least 2 options. |
 | `role` | `role <@role \| name \| id>` | Toggles a role on the invoking user. Server-only. |
 
 Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
 
-Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`.
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`.
+
+Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`. In `dmusers` and `dmrole`, placeholders are filled from the invoking user, not each recipient.
+
+`dmusers` and `dmrole` send one DM per recipient with a 1-second pause between sends, then reply with `Delivered: X, failed: Y`. Recipients who cannot be resolved (for example, users who left the server) and closed DMs count as failed without stopping the rest; bots and the invoking user are skipped. Both actions are rejected by `!trigger add`. `dmrole` requires the **Server Members Intent** to be enabled in the Discord Developer Portal (the bot enables it); without it role member lists are empty. Discord may rate-limit or restrict bots that send bulk DMs, so use these actions sparingly.
 
 `role` refuses to assign:
 
 - `@everyone` and integration-managed roles,
-- roles with any of: Administrator, Manage Server, Manage Roles, Manage Channels, Manage Messages, Manage Webhooks, Kick Members, Ban Members, Moderate Members, Mention Everyone,
+- roles with any of: Administrator, Manage Server, Manage Roles, Manage Channels, Manage Messages, Manage Webhooks, Manage Threads, Manage Nicknames, Manage Expressions, Manage Events, View Audit Log, Kick Members, Ban Members, Moderate Members, Mute Members, Deafen Members, Move Members, Mention Everyone,
 - roles at or above the bot's own top role.
 
 ### Scope restrictions
@@ -84,7 +90,7 @@ Restriction flags go immediately after the action name and can be combined:
 - `--channel <#channel | id | "channel name">` — allowed channels (max 10 channels). Threads and category children match their parent channel.
 - `--server` — pin to the server where the command was added. Any restriction flag implies this.
 
-Any restriction locks the command to the server it was added in. Re-adding a command overwrites it, including clearing restrictions if no flags are passed.
+Any restriction locks the command to the server it was added in. Re-adding a command overwrites it, including clearing restrictions if no flags are passed. Only the bot owner can create a global (server-independent) command by passing no flags; commands added by other admins are always pinned to their own server.
 
 ## Commands
 
@@ -95,6 +101,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | Command | Access | Description |
 |---|---|---|
 | `!ping` | everyone | Show websocket latency. |
+| `!help` | everyone | List available built-in and custom commands (respects permissions and scope). |
 | `!botinfo` | everyone | Uptime, memory, latency, server count, Python and discord.py versions. |
 | `!clear <amount>` | admin, server-only | Delete the last 1–100 messages. Bot needs Manage Messages and Read Message History. |
 | `!admin add <user>` | owner only | Grant a user bot admin access (mention or ID; bots rejected). |
@@ -110,7 +117,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | `!command list [server/role/channel id]` | everyone | List custom commands. Non-admins see only global commands and those of the current server. |
 | `!command actions` | everyone | Show available actions, placeholders, and restriction flags. |
 
-Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot: adding a command with an existing name replaces it, including its scope.
+Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot. A server admin can replace or remove a command owned by their server; global commands and commands owned by another server can only be changed or removed by the bot owner. Replacing a command also replaces its scope. Custom commands have a 3-second per-user cooldown (`Slow down` is returned on a repeat call).
 
 Examples:
 
@@ -129,7 +136,7 @@ Triggers respond to messages without a prefix. They always belong to the server 
 | Command | Access | Description |
 |---|---|---|
 | `!trigger add <match> <pattern> <action> [flags] <args>` | admin, server-only | Add a trigger. Supports `--role` / `--channel` restrictions. |
-| `!trigger remove <id>` | admin | Delete a trigger by ID (admins may remove triggers from any server). |
+| `!trigger remove <id>` | admin | Delete a trigger by ID (admins may remove their own server's triggers; the bot owner may remove any). |
 | `!trigger list [server/role/channel id]` | everyone | List triggers. Non-admins see only the current server's triggers. |
 
 Match types (all case-insensitive, checked against the first 500 characters of a message):
@@ -138,7 +145,7 @@ Match types (all case-insensitive, checked against the first 500 characters of a
 - `word` — whole-word match.
 - `exact` — full message equals the pattern (trimmed).
 - `starts` — message starts with the pattern.
-- `regex` — Python regex (`re.search`, case-insensitive; invalid regexes are rejected on add and skipped on load).
+- `regex` — case-insensitive regex with a 50 ms match timeout (`regex` package); invalid or pathologically slow regexes are rejected on add and skipped on load.
 
 Patterns are limited to 100 characters. Limits and behavior:
 
@@ -146,6 +153,7 @@ Patterns are limited to 100 characters. Limits and behavior:
 - Maximum 50 triggers per server.
 - Only the first matching trigger fires per message.
 - Messages that are real commands (e.g. `!ping`) do not fire triggers.
+- The `dmusers` and `dmrole` actions cannot be attached to triggers.
 
 Example:
 
@@ -160,7 +168,7 @@ Example:
 
 - Python 3.13 (Docker image uses `python:3.13-alpine`)
 - PostgreSQL (default backend), MySQL 8+/MariaDB, **or** SQLite (built into Python; `aiosqlite` is installed from `requirements.txt`)
-- A Discord bot token with the **Message Content** intent enabled in the Discord Developer Portal
+- A Discord bot token with the **Message Content** and **Server Members** intents enabled in the Discord Developer Portal (Server Members is required for `dmrole`)
 
 ### Environment variables
 
@@ -170,7 +178,8 @@ Copy `.env.example` to `.env` and fill in the values:
 |---|---|---|
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
-| `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. |
+| `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
+| `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). |
 | `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
@@ -186,7 +195,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `MYSQL_DB` | `botdb` | MySQL/MariaDB database name (when `DB_TYPE=mysql`). |
 | `MYSQL_POOL_MAX` | `2` | Maximum aiomysql pool connections (MySQL only). |
 | `DISCORD_PROXY` | empty | Optional HTTP(S) proxy for Discord traffic. |
-| `DB_NETWORK` | — (compose only) | Name of the external Docker network containing the existing Postgres or MySQL container. |
+| `DB_NETWORK` | — (compose overlays) | Name of the external Docker network containing the existing Postgres or MySQL container. |
 
 ### SQLite (no database server)
 
@@ -221,18 +230,13 @@ MYSQL_POOL_MAX=2
 
 Create the database and user beforehand; the bot creates its own tables at startup. MySQL 8's default `caching_sha2_password` authentication works because `cryptography` is installed from `requirements.txt`. Role and channel lists are stored in `JSON` columns.
 
-### Docker (recommended for PostgreSQL or MySQL)
+### Docker
 
-Postgres or MySQL is expected to be running as an existing container on an external Docker network:
+The base `docker-compose.yml` runs the bot with SQLite and a named volume for the database file. Set these values in `.env`:
 
-```
-# .env
-DB_NETWORK=your_database_network
-DB_HOST=your_postgres_container
-# For MySQL instead:
-# DB_TYPE=mysql
-# MYSQL_HOST=your_mysql_container
-...
+```env
+DB_TYPE=sqlite
+SQLITE_PATH=/data/kahya.db
 ```
 
 Then:
@@ -241,15 +245,28 @@ Then:
 docker compose up -d --build
 ```
 
-The container joins both the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`). The image runs as the non-root `botuser`.
+The `kahya-data` volume stores `/data`, so the SQLite file survives container rebuilds. The image runs as the non-root `botuser`.
 
-To run with SQLite in Docker instead, bypass `docker-compose.yml` (it requires `DB_NETWORK`) and mount a volume for the database file:
+For PostgreSQL or MySQL, keep the existing database container on an external Docker network and add the matching overlay so the bot joins it:
+
+```env
+# .env
+DB_TYPE=postgres
+DB_NETWORK=your_database_network
+DB_HOST=your_postgres_container
+# For MySQL instead:
+# DB_TYPE=mysql
+# MYSQL_HOST=your_mysql_container
+```
 
 ```bash
-docker build -t kahya .
-docker run -d --name kahya --env-file .env -v kahya-data:/data kahya
-# with DB_TYPE=sqlite and SQLITE_PATH=/data/kahya.db in .env
+# PostgreSQL
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+# MySQL / MariaDB
+docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
 ```
+
+The base file needs no external network, so SQLite works without `DB_NETWORK`. Both overlays join the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`), and fail fast if `DB_NETWORK` is missing.
 
 ### Local
 
@@ -266,7 +283,7 @@ Three backends are available, selected by `DB_TYPE`:
 
 - **PostgreSQL** (default) — uses `asyncpg` and `schema.sql`. Applied automatically at every startup; idempotent (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`).
 - **SQLite** — uses `aiosqlite` and `schema_sqlite.sql`. Data lives in the single file at `SQLITE_PATH` (default `bot.db`), created automatically. List columns are stored as JSON text; the schema is applied at startup and is idempotent.
-- **MySQL / MariaDB** — uses `aiomysql` and `schema_mysql.sql` with InnoDB/`utf8mb4` tables. Lists are stored in `JSON` columns, and the schema (`CREATE TABLE IF NOT EXISTS`) is applied at startup. The bot translates PostgreSQL-style `ON CONFLICT` clauses to `ON DUPLICATE KEY UPDATE`, uses `lastrowid` for inserted trigger IDs, and emulates `DELETE ... RETURNING` with a lookup before the delete.
+- **MySQL / MariaDB** — uses `aiomysql` and `schema_mysql.sql` with InnoDB/`utf8mb4` tables. Lists are stored in `JSON` columns, and the schema (`CREATE TABLE IF NOT EXISTS`) is applied at startup. The bot translates PostgreSQL-style `ON CONFLICT` clauses to `ON DUPLICATE KEY UPDATE`, uses `lastrowid` for inserted trigger IDs, and emulates `DELETE ... RETURNING` with a lookup before the delete (the cogs use plain guarded `DELETE` statements with row counts instead).
 
 All three schemas define the same tables:
 
@@ -275,11 +292,12 @@ All three schemas define the same tables:
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
 
-Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
+Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `purge_logs`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
 
 ## Logging & errors
 
 - Every command invocation is logged to `bot_logs` as `INFO`.
+- A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
 - Denied admin attempts are logged as `WARNING` and ignored silently.
 - User input errors (bad arguments, cooldowns, missing permissions) are logged as `WARNING` and answered with a short usage/error message.
 - Unexpected failures are logged as `ERROR` with a traceback and answered with a generic error message.
@@ -296,4 +314,4 @@ python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; `test_db.py`, `test_mysql.py`, and `test_sqlite_e2e.py` exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+Each prints `PASS`/`FAIL` per check and a summary; all four exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.

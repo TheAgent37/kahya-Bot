@@ -4,7 +4,8 @@ Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
     python tests/test_offline.py
 It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
 """
-import asyncio, os, sys, traceback
+import asyncio, os, pathlib, sys, time, traceback
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
@@ -40,19 +41,31 @@ class FakeDM:
     async def send(self, content=None, **kw):
         OUT.append((self.id, content, kw)); return NS()
 
+class FakeRole:
+    def __init__(self, id, name, permissions=None, members=()):
+        self.id, self.name = id, name
+        self.permissions = permissions or discord.Permissions.none()
+        self.managed = False
+        self.members = list(members)
+    def is_default(self): return False
+    def is_assignable(self): return True
+    def __ge__(self, other): return False
+
 class FakeGuild:
     def __init__(self, id, name):
         self.id, self.name = id, name
         self.me = NS(id=999, display_name="bot", top_role=NS())
-        self._roles = {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP")} if id == G_A else {}
+        self._roles = {R_MOD: NS(id=R_MOD, name="Mod Team"), R_VIP: NS(id=R_VIP, name="VIP Üye")} if id == G_A else {}
         self._channels = {}
+        self._members = {}
     def get_role(self, i): return self._roles.get(i)
+    def get_member(self, i): return self._members.get(i)
     def get_channel(self, i): return self._channels.get(i)
     get_channel_or_thread = get_channel
 
 class FakeMember:
-    def __init__(self, id, roles=()):
-        self.id, self.bot, self.display_name = id, False, f"user{id % 100}"
+    def __init__(self, id, roles=(), bot=False):
+        self.id, self.bot, self.display_name = id, bot, f"user{id % 100}"
         self.roles = [NS(id=r) for r in roles]; self.mention = f"<@{id}>"
         self.send = AsyncMock()
     def __str__(self): return self.display_name
@@ -64,12 +77,24 @@ class FakeMessage:
         self.id, self.content, self.author, self.channel = FakeMessage._n, content, author, channel
         self.guild = channel.guild; self._state = MagicMock(); self.mentions = []; self.attachments = []
         self.add_reaction = AsyncMock(); self.remove_reaction = AsyncMock()
+        self.edited_at = None
+        self.created_at = datetime.now(timezone.utc)
 
 class FakePool:
     def __init__(self):
         self.cmds, self.trigs, self.admins, self.logs, self._tid = {}, {}, {}, [], 0
+        self.purged = []
+        self.fail_purge = False
+        self.closed = False
     @staticmethod
     def _n(s): return " ".join(s.split())
+    async def purge_logs(self, days):
+        self.purged.append(days)
+        if self.fail_purge:
+            raise RuntimeError("db down")
+        return 2
+    async def close(self):
+        self.closed = True
     async def execute(self, sql, *a):
         s = self._n(sql)
         if s.startswith("INSERT INTO bot_logs"): self.logs.append(a); return 1
@@ -77,7 +102,20 @@ class FakePool:
             n, act, txt, roles, gid, ch = a
             self.cmds[n] = dict(name=n, action_type=act, reply_text=txt, required_roles=list(roles), guild_id=gid, channel_ids=list(ch))
             return 1
-        if s.startswith("DELETE FROM dynamic_commands"): return 1 if self.cmds.pop(a[0], None) is not None else 0
+        if s.startswith("DELETE FROM dynamic_commands"):
+            if len(a) == 2:
+                row = self.cmds.get(a[0])
+                if row is None or row["guild_id"] != a[1]:
+                    return 0
+            return 1 if self.cmds.pop(a[0], None) is not None else 0
+        if s.startswith("DELETE FROM dynamic_triggers"):
+            if "AND guild_id = $2" in s:
+                r = self.trigs.get(a[0])
+                if r is None or r["guild_id"] != a[1]:
+                    return 0
+                self.trigs.pop(a[0])
+                return 1
+            return 1 if self.trigs.pop(a[0], None) is not None else 0
         if s.startswith("INSERT INTO bot_admins"):
             if a[0] in self.admins: return 0
             self.admins[a[0]] = a[1]; return 1
@@ -97,6 +135,12 @@ class FakePool:
         s = self._n(sql)
         if s.startswith("SELECT action_type, reply_text FROM dynamic_commands WHERE name"):
             return self.cmds.get(a[0])
+        if s == "SELECT guild_id FROM dynamic_commands WHERE name = $1":
+            row = self.cmds.get(a[0])
+            return {"guild_id": row["guild_id"]} if row is not None else None
+        if s == "SELECT guild_id FROM dynamic_triggers WHERE id = $1":
+            row = self.trigs.get(a[0])
+            return {"guild_id": row["guild_id"]} if row is not None else None
         raise AssertionError("unhandled fetchrow: " + s)
     async def fetchval(self, sql, *a):
         s = self._n(sql)
@@ -106,6 +150,12 @@ class FakePool:
             self.trigs[self._tid] = dict(id=self._tid, guild_id=g, match_type=m, pattern=p, action_type=act, payload=pay, required_roles=list(roles), channel_ids=list(ch))
             return self._tid
         if s.startswith("DELETE FROM dynamic_triggers WHERE id"):
+            if "AND guild_id = $2" in s:
+                r = self.trigs.get(a[0])
+                if r is None or r["guild_id"] != a[1]:
+                    return None
+                self.trigs.pop(a[0])
+                return r["guild_id"]
             r = self.trigs.pop(a[0], None); return r["guild_id"] if r else None
         raise AssertionError("unhandled fetchval: " + s)
 
@@ -134,6 +184,14 @@ async def say(bot, content, author, channel):
     outs = [(c if c is not None else kw.get("embed")) for _, c, kw in OUT[o0:]]
     return outs, bot.db.logs[l0:]
 
+def reset_command_cooldowns(bot):
+    for cmd in bot.commands:
+        buckets = getattr(cmd, "_buckets", None)
+        cache = getattr(buckets, "_cache", None)
+        if cache is not None:
+            cache.clear()
+
+
 async def chat(bot, content, author, channel):
     """Plain (non-command) message, goes through on_message listeners."""
     o0, l0 = len(OUT), len(bot.db.logs)
@@ -159,7 +217,57 @@ async def main():
     # -- built-ins
     out, logs = await say(bot, "!ping", user, a1)
     check("!ping replies with latency", out and "42 ms" in out[0], out)
+    check("members intent enabled for dmrole", bot.intents.members is True, bot.intents)
+    out, _ = await say(bot, "!help", user, a1)
+    check("!help lists available commands", out and "ping" in str(out[0]).lower(), out)
     check("on_command logged INFO row", logs and logs[0] == ("INFO", "ping", USER), logs)
+
+    # -- log retention task
+    prev_retention = os.environ.get("LOG_RETENTION_DAYS")
+    try:
+        os.environ.pop("LOG_RETENTION_DAYS", None)
+        check("default log retention is 30 days", botmod._log_retention_days() == 30)
+        os.environ["LOG_RETENTION_DAYS"] = "0"
+        check("LOG_RETENTION_DAYS=0 disables cleanup", botmod._log_retention_days() == 0)
+        os.environ["LOG_RETENTION_DAYS"] = "7"
+        check("LOG_RETENTION_DAYS is parsed", botmod._log_retention_days() == 7)
+    finally:
+        if prev_retention is None:
+            os.environ.pop("LOG_RETENTION_DAYS", None)
+        else:
+            os.environ["LOG_RETENTION_DAYS"] = prev_retention
+
+    bot.log_retention_days = 7
+    bot.db.purged.clear()
+    await bot._purge_logs_loop.coro(bot)
+    check("purge loop calls db.purge_logs with configured days", bot.db.purged == [7], bot.db.purged)
+    bot.log_retention_days = 0
+    bot.db.purged.clear()
+    await bot._purge_logs_loop.coro(bot)
+    check("purge loop skips cleanup when retention is 0", bot.db.purged == [], bot.db.purged)
+    bot.log_retention_days = 30
+    bot.db.fail_purge = True
+    try:
+        await bot._purge_logs_loop.coro(bot)
+        survived = True
+    except Exception:
+        survived = False
+    bot.db.fail_purge = False
+    check("purge loop logs database errors without crashing", survived)
+
+    closer = botmod.Bot()
+    await closer._async_setup_hook()
+    closer.db = FakePool()
+    closer._purge_logs_loop.start()
+    await asyncio.sleep(0)
+    was_running = closer._purge_logs_loop.is_running()
+    await closer.close()
+    check(
+        "bot close stops the purge loop and closes the db",
+        was_running and not closer._purge_logs_loop.is_running() and closer.db.closed,
+        (was_running, closer._purge_logs_loop.is_running(), closer.db.closed),
+    )
+
     out, _ = await say(bot, "!botinfo", user, a1)
     check("!botinfo sends an embed with uptime+memory", out and isinstance(out[0], discord.Embed) and {f.name for f in out[0].fields} >= {"Uptime", "Memory"}, out)
 
@@ -202,6 +310,9 @@ async def main():
     # -- dynamic commands: basic actions
     out, _ = await say(bot, "!command add hello reply Hi {user} from {server}!", admin, a1)
     check("admin: !command add reply", out and "saved (reply)" in out[0] and "hello" in bot.db.cmds, out)
+    check("admin command is pinned to the admin's server", bot.db.cmds["hello"]["guild_id"] == G_A)
+    await say(bot, "!command add hello reply Hi {user} from {server}!", owner, a1)  # owner makes it global
+    check("owner can make a command global", bot.db.cmds["hello"]["guild_id"] is None)
     out, _ = await say(bot, "!hello", stranger, a2)
     check("anyone can run dynamic cmd; placeholders rendered", out == [f"Hi <@{STRANGER}> from Alpha!"], out)
     check("allowed_mentions disabled on reply", OUT[-1][2].get("allowed_mentions") is not None and not OUT[-1][2]["allowed_mentions"].everyone)
@@ -229,6 +340,127 @@ async def main():
     out, _ = await say(bot, "!command actions", user, a1)
     check("!command actions lists everything", out and all(k in out[0] for k in ("reply", "embed", "dm", "react", "random", "role", "--server")), out)
 
+    # -- per-user cooldowns
+    await say(bot, "!command add spammy reply slow down test", admin, a1)
+    out, _ = await say(bot, "!spammy", user, a1)
+    out2, _ = await say(bot, "!spammy", user, a1)
+    check("custom command cooldown blocks same user", out == ["slow down test"] and out2 and "Slow down" in out2[0], (out, out2))
+    out3, _ = await say(bot, "!spammy", stranger, a1)
+    check("custom command cooldown is per user", out3 == ["slow down test"], out3)
+
+    import actions as actions_mod
+    last_run = getattr(actions_mod, "_last_action_run", None)
+    if last_run is not None:
+        last_run.clear()
+    dm_user = FakeMember(9001)
+    dm_msg = FakeMessage("x", dm_user, a1)
+    await actions_mod.ACTIONS["dm"].run(dm_msg, "hello")
+    blocked = False
+    try:
+        await actions_mod.ACTIONS["dm"].run(dm_msg, "again")
+    except actions_mod.ActionError as exc:
+        blocked = "Try again" in str(exc)
+    check("dm action has per-user cooldown", dm_user.send.await_count == 1 and blocked, (dm_user.send.await_count, blocked))
+
+    # -- bulk DM actions
+    check(
+        "bulk DM actions have 120s cooldowns and 1s send delay",
+        actions_mod.ACTION_COOLDOWNS.get("dmusers") == 120.0
+        and actions_mod.ACTION_COOLDOWNS.get("dmrole") == 120.0
+        and actions_mod.BULK_DM_DELAY == 1.0,
+        (actions_mod.ACTION_COOLDOWNS, getattr(actions_mod, "BULK_DM_DELAY", None)),
+    )
+    actions_mod.BULK_DM_DELAY = 0
+    dm_a, dm_b = FakeMember(8101), FakeMember(8102)
+    dm_bot = FakeMember(8103, bot=True)
+    dm_fail = FakeMember(8104)
+    dm_fail.send = AsyncMock(side_effect=discord.HTTPException(NS(status=403, reason="Forbidden"), "closed DMs"))
+    gA._members = {m.id: m for m in (dm_a, dm_b, dm_bot, dm_fail)}
+
+    out, _ = await say(bot, f"!command add blast dmusers <@{dm_a.id}> {dm_b.id} | Hello {{username}} from {{server}}", admin, a1)
+    check("dmusers action saved", out and "saved (dmusers)" in out[0], out)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!blast", user, a1)
+    check(
+        "dmusers sends to listed users with invoker placeholders",
+        out == ["Delivered: 2, failed: 0"]
+        and dm_a.send.await_count == 1
+        and dm_b.send.await_count == 1
+        and dm_a.send.call_args.args[0] == "Hello user3 from Alpha"
+        and dm_b.send.call_args.args[0] == "Hello user3 from Alpha"
+        and dm_a.send.call_args.kwargs.get("allowed_mentions") is not None
+        and not dm_a.send.call_args.kwargs["allowed_mentions"].everyone,
+        (out, dm_a.send.call_args_list, dm_b.send.call_args_list),
+    )
+
+    out, _ = await say(bot, f"!command add toomany dmusers {' '.join(str(800000000000000000 + i) for i in range(26))} | hi", admin, a1)
+    check("dmusers rejects more than 25 users", out and "at most 25" in out[0] and "toomany" not in bot.db.cmds, out)
+    out, _ = await say(bot, f"!command add botdm dmusers <@{dm_bot.id}> | hi", admin, a1)
+    check("dmusers rejects bots at parse time", out and "bot" in out[0].lower() and "botdm" not in bot.db.cmds, out)
+
+    actions_mod._last_action_run.clear()
+    dm_a.send.reset_mock()
+    dm_fail.send.reset_mock()
+    before_self = user.send.await_count
+    out, _ = await say(bot, f"!command add blast2 dmusers <@{USER}> <@{dm_a.id}> <@{dm_fail.id}> | again", admin, a1)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!blast2", user, a1)
+    check(
+        "dmusers skips self, counts closed DMs as failed",
+        out == ["Delivered: 1, failed: 1"]
+        and dm_a.send.await_count == 1
+        and dm_fail.send.await_count == 1
+        and user.send.await_count == before_self,
+        (out, dm_a.send.await_count, dm_fail.send.await_count, user.send.await_count),
+    )
+
+    actions_mod._last_action_run.clear()
+    dm_a.send.reset_mock()
+    one_msg = FakeMessage("x", user, a1)
+    await actions_mod.ACTIONS["dmusers"].run(one_msg, f"{dm_a.id}|one")
+    blocked = False
+    try:
+        await actions_mod.ACTIONS["dmusers"].run(one_msg, f"{dm_a.id}|two")
+    except actions_mod.ActionError as exc:
+        blocked = "Try again" in str(exc)
+    check("dmusers enforces per-user action cooldown", blocked and dm_a.send.await_count == 1, (blocked, dm_a.send.await_count))
+
+    role_dm = FakeRole(10**15 + 8301, "Announce", members=[dm_a, dm_b, dm_bot, user, dm_fail])
+    gA._roles[role_dm.id] = role_dm
+    out, _ = await say(bot, f"!command add announce dmrole <@&{role_dm.id}> | Hi {{user}}", admin, a1)
+    check("dmrole action saved", out and "saved (dmrole)" in out[0], out)
+    actions_mod._last_action_run.clear()
+    dm_a.send.reset_mock(); dm_b.send.reset_mock(); dm_bot.send.reset_mock(); dm_fail.send.reset_mock(); user.send.reset_mock()
+    out, _ = await say(bot, "!announce", user, a1)
+    check(
+        "dmrole sends to role members, skips bots/self, counts failures",
+        out == ["Delivered: 2, failed: 1"]
+        and dm_a.send.await_count == 1
+        and dm_b.send.await_count == 1
+        and dm_bot.send.await_count == 0
+        and user.send.await_count == 0
+        and dm_a.send.call_args.args[0] == f"Hi <@{USER}>",
+        (out, dm_a.send.await_count, dm_b.send.await_count, dm_bot.send.await_count, user.send.await_count),
+    )
+
+    big_members = [FakeMember(8200 + i) for i in range(51)]
+    big_role = FakeRole(10**15 + 8302, "BigRole", members=big_members)
+    gA._roles[big_role.id] = big_role
+    out, _ = await say(bot, f"!command add bigdm dmrole {big_role.id} | hi", admin, a1)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!bigdm", user, a1)
+    check(
+        "dmrole rejects roles over 50 members",
+        out and "too many" in out[0].lower() and all(m.send.await_count == 0 for m in big_members),
+        out,
+    )
+
+    out, _ = await say(bot, f"!trigger add contains hi dmusers <@{dm_a.id}> | hi", admin, a1)
+    check("dmusers rejected in trigger add", out and "trigger" in out[0].lower() and not any(t["action_type"] == "dmusers" for t in bot.db.trigs.values()), out)
+    out, _ = await say(bot, f"!trigger add contains hi dmrole <@&{role_dm.id}> | hi", admin, a1)
+    check("dmrole rejected in trigger add", out and "trigger" in out[0].lower() and not any(t["action_type"] == "dmrole" for t in bot.db.trigs.values()), out)
+    actions_mod.BULK_DM_DELAY = 1.0
+
     # -- scoped commands
     out, _ = await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
     row = bot.db.cmds.get("vault", {})
@@ -236,6 +468,7 @@ async def main():
     check("scoped add message mentions lock", out and "server-locked" in out[0] and "1 role" in out[0] and "1 channel" in out[0], out)
     out, _ = await say(bot, "!vault", modu, a1)
     check("vault: right guild+channel+role -> works", out == ["top secret"], out)
+    reset_command_cooldowns(bot)
     out, _ = await say(bot, "!vault", modu, thread)
     check("vault: thread under allowed channel -> works", out == ["top secret"], out)
     out, _ = await say(bot, "!vault", user, a1)
@@ -249,6 +482,21 @@ async def main():
 
     out, _ = await say(bot, '!command add vipzone reply --role "Mod Team" --role <@&%d> vip stuff' % R_VIP, admin, a2)
     check("quoted role name resolves, 2 roles", bot.db.cmds["vipzone"]["required_roles"] == [R_MOD, R_VIP], bot.db.cmds.get("vipzone"))
+    out, _ = await say(bot, "!command add curly reply --role “VIP Üye” curly ok", admin, a2)
+    check("curly-quoted role name resolves", out and "saved" in out[0] and bot.db.cmds.get("curly", {}).get("required_roles") == [R_VIP], (out, bot.db.cmds.get("curly")))
+
+    missing_perms = [
+        p for p in (
+            "manage_threads", "manage_nicknames", "manage_expressions", "manage_events",
+            "view_audit_log", "mute_members", "deafen_members", "move_members",
+        )
+        if not getattr(actions_mod.DANGEROUS_PERMS, p)
+    ]
+    check("DANGEROUS_PERMS includes moderation permissions", not missing_perms, missing_perms)
+    dangerous_role = FakeRole(777777777777777701, "ThreadMod", discord.Permissions(manage_threads=True))
+    gA._roles[dangerous_role.id] = dangerous_role
+    out, _ = await say(bot, f"!command add badrole2 role <@&{dangerous_role.id}>", admin, a1)
+    check("role action rejects role with manage_threads", out and "moderation/admin" in out[0] and "badrole2" not in bot.db.cmds, (out, bot.db.cmds.get("badrole2")))
     out, _ = await say(bot, "!command add onlyhere reply --server 12345 digits stay in text", admin, a1)
     check("--server pins guild; numeric payload preserved", bot.db.cmds["onlyhere"]["guild_id"] == G_A and bot.db.cmds["onlyhere"]["reply_text"] == "12345 digits stay in text", bot.db.cmds.get("onlyhere"))
     out, _ = await say(bot, "!onlyhere", user, a2)
@@ -261,11 +509,11 @@ async def main():
     check("unknown role rejected", out and "couldn't find the role" in out[0], out)
     out, _ = await say(bot, "!command add badchan reply --channel <#777777777777777777> hi", admin, a1)
     check("unknown channel rejected", out and "couldn't find the channel" in out[0], out)
-    await say(bot, "!command add vault reply public now", admin, a1)
+    await say(bot, "!command add vault reply public now", owner, a1)
     check("re-add without flags clears restrictions", bot.db.cmds["vault"]["guild_id"] is None and not bot.db.cmds["vault"]["required_roles"])
     out, _ = await say(bot, "!vault", stranger, b1)
     check("cleared command is global again", out == ["public now"], out)
-    await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", admin, a1)
+    await say(bot, f"!command add vault reply --role <@&{R_MOD}> --channel <#{CH_A1}> top secret", owner, a1)
 
     # -- command list visibility + filters
     out, _ = await say(bot, "!command list", admin, a1)
@@ -285,13 +533,52 @@ async def main():
     out, _ = await say(bot, "!command list 123456789012345678", admin, a1)
     check("filter with no hits", out and "No custom commands" in out[0], out)
 
-    # -- remove
+    # -- remove + ownership
     out, _ = await say(bot, "!command remove hello", admin, a1)
-    check("remove deletes + unregisters", out and "removed" in out[0] and bot.get_command("hello") is None)
+    check("admin cannot remove a global command", out and "Only the bot owner" in out[0] and "hello" in bot.db.cmds, out)
+    out, _ = await say(bot, "!command remove hello", owner, a1)
+    check("owner removes global command + unregisters", out and "removed" in out[0] and bot.get_command("hello") is None, out)
     out, _ = await say(bot, "!hello", user, a1)
     check("removed command no longer exists", out == [], out)
     out, _ = await say(bot, "!command remove hello", admin, a1)
     check("remove unknown reports", out and "No custom command" in out[0], out)
+
+    out, _ = await say(bot, "!command add localrules reply --server only here", admin, a1)
+    check("A admin adds server command", out and "saved" in out[0] and bot.db.cmds["localrules"]["guild_id"] == G_A, out)
+    out, _ = await say(bot, "!command add localrules reply hijacked", admin, b1)
+    check("B admin cannot overwrite A command", out and "already used by another server" in out[0] and bot.db.cmds["localrules"]["reply_text"] == "only here" and bot.db.cmds["localrules"]["guild_id"] == G_A, out)
+    out, _ = await say(bot, "!command remove localrules", admin, b1)
+    check("B admin cannot remove A command", out and "Only the bot owner" in out[0] and "localrules" in bot.db.cmds, out)
+    out, _ = await say(bot, "!command add localrules reply --server changed by A", admin, a1)
+    check("A admin can overwrite own server command", out and "saved" in out[0] and bot.db.cmds["localrules"]["reply_text"] == "changed by A", out)
+    out, _ = await say(bot, "!command remove localrules", admin, a1)
+    check("A admin can remove own server command", out and "removed" in out[0] and "localrules" not in bot.db.cmds and bot.get_command("localrules") is None, out)
+
+    # Admin commands added without flags are pinned to the admin's own server, so the
+    # admin can still edit/remove them (regression: they used to become global and locked).
+    out, _ = await say(bot, "!command add plaina reply first", admin, a1)
+    check("admin plain add is pinned to own server", out and "saved" in out[0] and bot.db.cmds["plaina"]["guild_id"] == G_A, out)
+    out, _ = await say(bot, "!command add plaina reply second", admin, a1)
+    check("admin can edit own plain command", out and "saved" in out[0] and bot.db.cmds["plaina"]["reply_text"] == "second", out)
+    out, _ = await say(bot, "!command add plaina reply hijack", admin, b1)
+    check("B admin cannot overwrite A's plain command", out and "already used by another server" in out[0] and bot.db.cmds["plaina"]["reply_text"] == "second", out)
+    out, _ = await say(bot, "!plaina", stranger, b1)
+    check("plain admin command does not run in other servers", out == [], out)
+    out, _ = await say(bot, "!command remove plaina", admin, a1)
+    check("admin can remove own plain command", out and "removed" in out[0] and "plaina" not in bot.db.cmds, out)
+
+    out, _ = await say(bot, "!command add ownerover reply --server mine", admin, a1)
+    out, _ = await say(bot, "!command add ownerover reply owner override", owner, b1)
+    check("owner can overwrite another server's command", out and "saved" in out[0] and bot.db.cmds["ownerover"]["reply_text"] == "owner override" and bot.db.cmds["ownerover"]["guild_id"] is None, out)
+    await say(bot, "!command remove ownerover", owner, b1)
+
+    out, _ = await say(bot, "!command add globalcmd reply global", owner, a1)
+    out, _ = await say(bot, "!command add globalcmd reply taken", admin, a1)
+    check("admin cannot overwrite a global command", out and "already used by another server" in out[0] and bot.db.cmds["globalcmd"]["reply_text"] == "global", out)
+    out, _ = await say(bot, "!command remove globalcmd", admin, a1)
+    check("admin cannot remove a global command", out and "Only the bot owner" in out[0] and "globalcmd" in bot.db.cmds, out)
+    out, _ = await say(bot, "!command remove globalcmd", owner, a1)
+    check("owner can remove a global command", out and "removed" in out[0] and "globalcmd" not in bot.db.cmds, out)
 
     # -- triggers
     out, _ = await say(bot, '!trigger add word "good morning" reply Morning {user}!', admin, a1)
@@ -320,6 +607,31 @@ async def main():
     out, _ = await say(bot, '!trigger add regex "^(hi|hey)$" random Hello | Howdy', admin, b1)
     out, _ = await say(bot, '!trigger add regex "([" reply x', admin, a1)
     check("invalid regex rejected", out and "Invalid regex" in out[0], out)
+    out, _ = await say(bot, '!trigger add regex "(a|aa)+$" reply x', admin, a1)
+    check("catastrophic regex rejected on add", out and "too slow" in out[0], out)
+
+    from cogs.triggers import Trigger, _compile
+
+    class _TimeoutRegex:
+        def search(self, text, timeout=None):
+            if timeout is None:
+                return True
+            raise TimeoutError
+
+    timed = Trigger(90, G_A, "regex", "x", "reply", "x", _TimeoutRegex())
+    check("regex timeout is caught as no match", timed.matches("anything") is False)
+
+    slow = Trigger(91, G_A, "regex", "(a+)+$", "reply", "x", _compile("regex", "(a+)+$"))
+    started = time.monotonic()
+    result = slow.matches("a" * 24 + "!")
+    elapsed = time.monotonic() - started
+    check("catastrophic regex finishes quickly", result is False and elapsed < 0.5, (result, elapsed))
+
+    started = time.monotonic()
+    result = slow.matches("a" * 30 + "!")
+    elapsed = time.monotonic() - started
+    check("catastrophic regex with 30 chars is under 1s", result is False and elapsed < 1.0, (result, elapsed))
+
     out, _ = await say(bot, "!trigger add bogus hi reply x", admin, a1)
     check("invalid match type rejected", out and "Match type" in out[0], out)
     out, _ = await say(bot, "!trigger add word hi reply x", stranger, a1)
@@ -337,8 +649,14 @@ async def main():
     check("trigger list filter by guild", out and "#3" in out[0] and "#1" not in out[0], out)
     out, _ = await say(bot, f"!trigger list {CH_A1}", admin, a1)
     check("trigger list filter by channel", out and "#2" in out[0] and "#3" not in out[0], out)
+    out, _ = await say(bot, "!trigger add contains temp reply tmp", admin, a1)
+    temp_id = max(bot.db.trigs)
+    out, _ = await say(bot, f"!trigger remove {temp_id}", admin, a1)
+    check("admin removes trigger of own server", out and "removed" in out[0] and temp_id not in bot.db.trigs, out)
     out, _ = await say(bot, "!trigger remove 3", admin, a1)
-    check("admin removes trigger of another server", out and "removed" in out[0] and 3 not in bot.db.trigs, out)
+    check("admin cannot remove trigger of another server", out and "Only the bot owner" in out[0] and 3 in bot.db.trigs, out)
+    out, _ = await say(bot, "!trigger remove 3", owner, a1)
+    check("owner removes trigger of another server", out and "removed" in out[0] and 3 not in bot.db.trigs, out)
     out, _ = await say(bot, "!trigger remove 99", admin, a1)
     check("remove unknown trigger", out and "No trigger" in out[0], out)
     out, _ = await say(bot, "!trigger", user, a1)
@@ -365,8 +683,25 @@ async def main():
     out, _ = await say(bot, "!command add late reply x", admin, a1)
     check("removed admin loses access immediately", out == [], out)
 
+    root = pathlib.Path(__file__).resolve().parent.parent
+    base_compose = (root / "docker-compose.yml").read_text()
+    pg_compose = (root / "docker-compose.postgres.yml").read_text()
+    my_compose = (root / "docker-compose.mysql.yml").read_text()
+    check(
+        "base compose mounts kahya-data and needs no DB_NETWORK",
+        "kahya-data:/data" in base_compose and "DB_NETWORK" not in base_compose,
+        base_compose,
+    )
+    check(
+        "postgres and mysql overlays join dbnet",
+        all("dbnet" in c and "DB_NETWORK" in c for c in (pg_compose, my_compose)),
+        (pg_compose, my_compose),
+    )
+
     fails = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
-    if fails: print("FAILED:", *fails, sep="\n  ")
+    if fails:
+        print("FAILED:", *fails, sep="\n  ")
+        sys.exit(1)
 
 asyncio.run(main())
