@@ -181,7 +181,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
-| `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). |
+| `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). Defaults to `bot.db` outside Docker; the base Docker Compose file forces `/data/kahya.db` on the `kahya-data` volume. |
 | `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
 | `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
 | `POSTGRES_USER` | `botuser` | PostgreSQL user (when `DB_TYPE=postgres`). |
@@ -209,6 +209,8 @@ DB_TYPE=sqlite
 SQLITE_PATH=bot.db
 ```
 
+Outside Docker, `SQLITE_PATH=bot.db` is fine. When running in Docker, the path must be `/data/kahya.db` so the database lives on the `kahya-data` volume; the base compose file forces this (see [Docker](#docker)).
+
 No PostgreSQL container or Docker network is needed. The database file (and its parent directory) is created automatically on first start; keep the file backed up.
 
 ### MySQL / MariaDB
@@ -232,11 +234,10 @@ Create the database and user beforehand; the bot creates its own tables at start
 
 ### Docker
 
-The base `docker-compose.yml` runs the bot with SQLite and a named volume for the database file. Set these values in `.env`:
+The base `docker-compose.yml` runs the bot with SQLite and a named volume for the database file. The compose file forces `SQLITE_PATH=/data/kahya.db` via `environment:`, which overrides any `SQLITE_PATH` value in `.env`. Set this in `.env`:
 
 ```env
 DB_TYPE=sqlite
-SQLITE_PATH=/data/kahya.db
 ```
 
 Then:
@@ -245,7 +246,7 @@ Then:
 docker compose up -d --build
 ```
 
-The `kahya-data` volume stores `/data`, so the SQLite file survives container rebuilds. The image runs as the non-root `botuser`.
+The `kahya-data` volume is mounted at `/data`, where the SQLite database lives at `/data/kahya.db`, so it survives container rebuilds and recreation. The image runs as the non-root `botuser`. Note that `docker compose down -v` deletes the `kahya-data` volume and therefore the database.
 
 For PostgreSQL or MySQL, keep the existing database container on an external Docker network and add the matching overlay so the bot joins it:
 
