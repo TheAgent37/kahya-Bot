@@ -28,11 +28,12 @@ class InteractionChannel:
 class InteractionMessage:
     """Minimal message-like object for running an action from a button press."""
 
-    def __init__(self, interaction) -> None:
+    def __init__(self, interaction, name=None) -> None:
         self.author = interaction.user
         self.guild = interaction.guild
         self.id = getattr(interaction, "id", None)
         self.channel = InteractionChannel(interaction)
+        self.cooldown_scope = name
 
     async def add_reaction(self, *args, **kwargs):
         raise ActionError("This action can't be used with a button.")

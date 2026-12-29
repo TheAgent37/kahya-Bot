@@ -72,15 +72,11 @@ class Dynamic(commands.Cog):
                 row["name"], row["guild_id"], row["required_roles"], row["channel_ids"]
             ):
                 logger.warning("Skipped dynamic command %r (name conflict)", row["name"])
-        add_items = getattr(self.bot, "add_dynamic_items", None)
-        if add_items is not None:
-            add_items(CommandButton)
+        self.bot.add_dynamic_items(CommandButton)
         logger.info("Registered %d dynamic commands", len(self._registered))
 
     async def cog_unload(self) -> None:
-        remove_items = getattr(self.bot, "remove_dynamic_items", None)
-        if remove_items is not None:
-            remove_items(CommandButton)
+        self.bot.remove_dynamic_items(CommandButton)
         for name in list(self._registered):
             self._unregister(name)
 
@@ -157,15 +153,30 @@ class Dynamic(commands.Cog):
                 _last_button_use.clear()
         _last_button_use[key] = now
 
-        row = await self.bot.db.fetchrow(
-            "SELECT action_type, reply_text FROM dynamic_commands WHERE name = $1", name
-        )
+        try:
+            row = await self.bot.db.fetchrow(
+                "SELECT action_type, reply_text, guild_id, required_roles, channel_ids "
+                "FROM dynamic_commands WHERE name = $1",
+                name,
+            )
+        except Exception:
+            logger.exception("Failed to load button command %s", name)
+            await self._button_reply(
+                interaction, "Something went wrong while running that command."
+            )
+            await self.bot.write_log("ERROR", f"button:{name}", user.id)
+            return
         if row is None:
             await self._button_reply(interaction, "This button is no longer available.")
             return
 
+        scope = CommandScope(
+            row["guild_id"],
+            set(row["required_roles"] or ()),
+            set(row["channel_ids"] or ()),
+        )
         try:
-            _check_scope(self._scopes.get(name), guild, interaction.channel, user)
+            _check_scope(scope, guild, interaction.channel, user)
         except OutOfScope:
             await self._button_reply(interaction, "This isn't available here.")
             return
@@ -178,7 +189,7 @@ class Dynamic(commands.Cog):
             await self._button_reply(interaction, "This button is no longer available.")
             return
 
-        message = InteractionMessage(interaction)
+        message = InteractionMessage(interaction, name)
         try:
             await ACTIONS[action_type].run(message, row["reply_text"])
         except ActionError as exc:

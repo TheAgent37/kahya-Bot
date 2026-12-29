@@ -1231,6 +1231,157 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     )
 
 
+async def test_button_scope_uses_db_row(bot, gA, gB, a1, a2, b1, users):
+    cog = bot.get_cog("Dynamic")
+    await bot.db.execute(
+        "INSERT INTO dynamic_commands "
+        "(name, action_type, reply_text, required_roles, guild_id, channel_ids) "
+        "VALUES ($1, $2, $3, $4, $5, $6) "
+        "ON CONFLICT (name) DO UPDATE SET action_type = EXCLUDED.action_type, "
+        "reply_text = EXCLUDED.reply_text, required_roles = EXCLUDED.required_roles, "
+        "guild_id = EXCLUDED.guild_id, channel_ids = EXCLUDED.channel_ids",
+        "ping",
+        "reply",
+        "DB scope ran",
+        [R_MOD],
+        G_A,
+        [CH_A1],
+    )
+    await bot.db.execute(
+        "INSERT INTO dynamic_commands "
+        "(name, action_type, reply_text, required_roles, guild_id, channel_ids) "
+        "VALUES ($1, $2, $3, $4, $5, $6) "
+        "ON CONFLICT (name) DO UPDATE SET action_type = EXCLUDED.action_type, "
+        "reply_text = EXCLUDED.reply_text, required_roles = EXCLUDED.required_roles, "
+        "guild_id = EXCLUDED.guild_id, channel_ids = EXCLUDED.channel_ids",
+        "clear",
+        "reply",
+        "wrong guild ran",
+        [],
+        G_B,
+        [],
+    )
+    conflict_skipped = (
+        cog._register("ping", G_A, {R_MOD}, {CH_A1}) is False
+        and cog._register("clear", G_B, (), ()) is False
+        and cog._scopes.get("ping") is None
+        and cog._scopes.get("clear") is None
+    )
+    no_role = FakeMember(_id(81))
+    reset_timers(bot)
+    inter_role, _ = await click(bot, "ping", no_role, gA, a1)
+    mod = users["mod"]
+    reset_timers(bot)
+    inter_channel, _ = await click(bot, "ping", mod, gA, a2)
+    reset_timers(bot)
+    inter_guild, _ = await click(bot, "clear", mod, gA, a1)
+    reset_timers(bot)
+    inter_ok, _ = await click(bot, "ping", mod, gA, a1)
+    check(
+        "button scope is loaded from DB row when command is not in _scopes cache",
+        conflict_skipped
+        and followup_contents(inter_role) == ["You don't have the required role."]
+        and followup_contents(inter_channel) == ["This isn't available here."]
+        and followup_contents(inter_guild) == ["This isn't available here."]
+        and followup_contents(inter_ok) == ["DB scope ran"]
+        and all(
+            deferred_first(i) and followups_clean(i)
+            for i in (inter_role, inter_channel, inter_guild, inter_ok)
+        )
+        and not no_role.roles,
+        (
+            conflict_skipped,
+            followup_contents(inter_role),
+            followup_contents(inter_channel),
+            followup_contents(inter_guild),
+            followup_contents(inter_ok),
+            no_role.roles,
+        ),
+    )
+    await bot.db.execute(
+        "DELETE FROM dynamic_commands WHERE name IN ($1, $2)", "ping", "clear"
+    )
+
+
+async def test_button_db_lookup_failure(bot, gA, a1, users):
+    import cogs.dynamic as dynamic_mod
+
+    presser = FakeMember(_id(82))
+    reset_timers(bot)
+    failure = AsyncMock(side_effect=RuntimeError("db down"))
+    with patch.object(dynamic_mod.logger, "exception") as logged_exception:
+        with patch.object(bot.db, "fetchrow", new=failure):
+            interaction, _ = await click(bot, "clickreply", presser, gA, a1)
+        traceback_logged = logged_exception.called
+    log = await latest_log(bot)
+    check(
+        "DB failure after defer replies with ephemeral error and logs",
+        followup_contents(interaction)
+        == ["Something went wrong while running that command."]
+        and deferred_first(interaction)
+        and followups_clean(interaction)
+        and traceback_logged
+        and log == {"level": "ERROR", "command": "button:clickreply", "user_id": presser.id},
+        (followup_contents(interaction), traceback_logged, log),
+    )
+
+
+async def test_button_cooldown_per_command(bot, gA, a1, users):
+    import cogs.dynamic as dynamic_mod
+
+    owner = users["owner"]
+    out1, _ = await say(bot, f"!command add bgive1 giverole <@&{R_VIP}>", owner, a1)
+    out2, _ = await say(bot, f"!command add bgive2 giverole <@&{R_MOD}>", owner, a1)
+    saved = bool(out1) and "saved" in out1[0] and bool(out2) and "saved" in out2[0]
+
+    panel_user = FakeMember(_id(83))
+    reset_timers(bot)
+    inter_first, _ = await click(bot, "bgive1", panel_user, gA, a1)
+    inter_second, _ = await click(bot, "bgive2", panel_user, gA, a1)
+    roles_ok = any(r.id == R_VIP for r in panel_user.roles) and any(
+        r.id == R_MOD for r in panel_user.roles
+    )
+
+    same_user = FakeMember(_id(84))
+    reset_timers(bot)
+    inter_same1, _ = await click(bot, "bgive1", same_user, gA, a1)
+    dynamic_mod._last_button_use[(same_user.id, "bgive1")] = time.monotonic() - 4
+    inter_same2, _ = await click(bot, "bgive1", same_user, gA, a1)
+
+    prefix_user = FakeMember(_id(85))
+    reset_timers(bot)
+    prefix_out1, _ = await say(bot, "!bgive1", prefix_user, a1)
+    reset_cooldowns(bot)
+    prefix_out2, _ = await say(bot, "!bgive2", prefix_user, a1)
+
+    check(
+        "role-panel buttons have per-command action cooldown without changing prefix behavior",
+        saved
+        and followup_contents(inter_first) == ["You now have the **VIP** role."]
+        and followup_contents(inter_second) == ["You now have the **Mod Team** role."]
+        and roles_ok
+        and followup_contents(inter_same1) == ["You now have the **VIP** role."]
+        and followup_contents(inter_same2)
+        and followup_contents(inter_same2)[0].startswith("Try again in ")
+        and any(r.id == R_VIP for r in same_user.roles)
+        and prefix_out1 == ["You now have the **VIP** role."]
+        and prefix_out2
+        and prefix_out2[0].startswith("Try again in ")
+        and not any(r.id == R_MOD for r in prefix_user.roles),
+        (
+            saved,
+            followup_contents(inter_first),
+            followup_contents(inter_second),
+            roles_ok,
+            followup_contents(inter_same1),
+            followup_contents(inter_same2),
+            prefix_out1,
+            prefix_out2,
+            prefix_user.roles,
+        ),
+    )
+
+
 async def main():
     with tempfile.TemporaryDirectory() as td:
         path = pathlib.Path(td) / "bot.db"
@@ -1260,6 +1411,9 @@ async def main():
             await test_giverole(bot, gA, a1, users)
             await test_embedbutton_parse_and_run(bot, gA, gB, a1, users)
             await test_clicks(bot, gA, gB, a1, a2, thread, b1, users)
+            await test_button_scope_uses_db_row(bot, gA, gB, a1, a2, b1, users)
+            await test_button_db_lookup_failure(bot, gA, a1, users)
+            await test_button_cooldown_per_command(bot, gA, a1, users)
 
             # Simulated restart: a fresh bot/cog still resolves the same custom_id.
             bot2 = await make_bot(path)

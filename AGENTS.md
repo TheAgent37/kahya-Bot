@@ -48,7 +48,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Supports multiple action types via factory pattern
    - Implements scope checking for role/channel/server restrictions, shared by prefix commands and button clicks
    - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`
-   - `handle_button()` defers the interaction, throttles per user/command for 3 seconds, re-checks scope and the button action whitelist, then runs the target action for the presser through `buttons.InteractionMessage` (ephemeral replies, `button:<name>` logs)
+   - `handle_button()` defers the interaction, throttles per user/command for 3 seconds, loads the command row (including scope) from the DB, re-checks scope and the button action whitelist, then runs the target action for the presser through `buttons.InteractionMessage` (ephemeral replies, `button:<name>` logs)
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)

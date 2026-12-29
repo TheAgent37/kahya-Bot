@@ -55,7 +55,7 @@ ACTION_COOLDOWNS: dict[str, float] = {
     "embedbutton": 10.0,
 }
 MAX_COOLDOWN_ENTRIES = 5000
-_last_action_run: dict[tuple[int, str], float] = {}
+_last_action_run: dict[tuple[int, str, str | None], float] = {}
 
 
 class ActionError(Exception):
@@ -89,7 +89,7 @@ class Action:
         seconds = ACTION_COOLDOWNS.get(self.name)
         if not seconds:
             return
-        key = (message.author.id, self.name)
+        key = (message.author.id, self.name, getattr(message, "cooldown_scope", None))
         now = time.monotonic()
         last = _last_action_run.get(key)
         if last is not None and now - last < seconds:
