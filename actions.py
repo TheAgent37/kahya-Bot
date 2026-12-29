@@ -17,6 +17,9 @@ MAX_TEXT = 2000
 MAX_BULK_USERS = 25
 MAX_ROLE_DM_MEMBERS = 50
 BULK_DM_DELAY = 1.0     # seconds between direct messages in bulk actions
+NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+BUTTON_ACTION_ORDER = ("reply", "embed", "dm", "random", "role", "giverole")
+BUTTON_ACTIONS = set(BUTTON_ACTION_ORDER)
 
 # Roles with any of these permissions can never be handed out by a custom action.
 DANGEROUS_PERMS = discord.Permissions(
@@ -48,6 +51,8 @@ ACTION_COOLDOWNS: dict[str, float] = {
     "dmusers": 120.0,
     "dmrole": 120.0,
     "role": 10.0,
+    "giverole": 10.0,
+    "embedbutton": 10.0,
 }
 MAX_COOLDOWN_ENTRIES = 5000
 _last_action_run: dict[tuple[int, str], float] = {}
@@ -159,7 +164,7 @@ class DmAction(Action):
     async def run(self, message, payload):
         self.check_cooldown(message)
         try:
-            await message.author.send(render(payload, message))
+            await message.author.send(render(payload, message), allowed_mentions=NO_MENTIONS)
         except discord.HTTPException:
             await _send(message, "I couldn't DM you. Check your privacy settings.")
 
@@ -360,24 +365,30 @@ def _is_dangerous(role: discord.Role) -> bool:
     return bool(role.permissions.value & DANGEROUS_PERMS.value)
 
 
+async def _resolve_assignable_role(ctx, arg: str) -> discord.Role:
+    """Resolve and validate a role that the bot is allowed to assign."""
+    if ctx.guild is None:
+        raise ActionError("Role actions only work in a server.")
+    try:
+        role = await commands.RoleConverter().convert(ctx, arg.strip())
+    except commands.BadArgument:
+        raise ActionError("I couldn't find that role.") from None
+    if role.is_default() or role.managed:
+        raise ActionError("That role can't be assigned.")
+    if _is_dangerous(role):
+        raise ActionError("Roles with moderation/admin permissions can't be used here.")
+    if role >= ctx.guild.me.top_role:
+        raise ActionError("That role is above my highest role, so I can't assign it.")
+    return role
+
+
 class RoleAction(Action):
     name = "role"
     usage = "role <@role | role name | role id>"
     description = "Toggle a (non-privileged) role on the user."
 
     async def parse(self, ctx, arg):
-        if ctx.guild is None:
-            raise ActionError("Role actions only work in a server.")
-        try:
-            role = await commands.RoleConverter().convert(ctx, arg.strip())
-        except commands.BadArgument:
-            raise ActionError("I couldn't find that role.") from None
-        if role.is_default() or role.managed:
-            raise ActionError("That role can't be assigned.")
-        if _is_dangerous(role):
-            raise ActionError("Roles with moderation/admin permissions can't be used here.")
-        if role >= ctx.guild.me.top_role:
-            raise ActionError("That role is above my highest role, so I can't assign it.")
+        role = await _resolve_assignable_role(ctx, arg)
         return str(role.id)
 
     async def run(self, message, payload):
@@ -402,6 +413,97 @@ class RoleAction(Action):
             raise ActionError("I don't have permission to change that role.") from None
 
 
+class GiveRoleAction(Action):
+    name = "giverole"
+    usage = "giverole <@role | role name | role id>"
+    description = "Give a (non-privileged) role to the user; never removes it."
+    allow_in_triggers = True
+
+    async def parse(self, ctx, arg):
+        role = await _resolve_assignable_role(ctx, arg)
+        return str(role.id)
+
+    async def run(self, message, payload):
+        self.check_cooldown(message)
+        guild = message.guild
+        if guild is None:
+            raise ActionError("This only works in a server.")
+        role = guild.get_role(int(payload))
+        if role is None:
+            raise ActionError("That role no longer exists.")
+        if _is_dangerous(role) or not role.is_assignable():
+            raise ActionError("I can't assign that role.")
+        member = message.author
+        if any(r.id == role.id for r in member.roles):
+            await _send(message, f"You already have the **{role.name}** role.")
+            return
+        try:
+            await member.add_roles(role, reason="Dynamic command/trigger")
+        except discord.Forbidden:
+            raise ActionError("I don't have permission to change that role.") from None
+        await _send(message, f"You now have the **{role.name}** role.")
+
+
+class EmbedButtonAction(Action):
+    name = "embedbutton"
+    usage = "embedbutton <command> | <button label> | <title> | <description>"
+    description = "Post an embed with a button that runs another custom command for whoever presses it."
+    allow_in_triggers = False
+
+    async def parse(self, ctx, arg):
+        if ctx.guild is None:
+            raise ActionError("Embed buttons only work in a server.")
+        parts = [part.strip() for part in arg.split("|", 3)]
+        if len(parts) != 4:
+            raise ActionError(f"Usage: `{self.usage}`")
+        command = parts[0].lstrip("!").lower()
+        label, title, desc = parts[1], parts[2], parts[3]
+        if not NAME_RE.fullmatch(command):
+            raise ActionError(
+                "Command names must be 1-32 characters: letters, digits, `_` or `-`."
+            )
+        row = await ctx.bot.db.fetchrow(
+            "SELECT action_type, guild_id FROM dynamic_commands WHERE name = $1", command
+        )
+        if row is None or (
+            row["guild_id"] is not None and row["guild_id"] != ctx.guild.id
+        ):
+            raise ActionError("I couldn't find a command with that name in this server.")
+        if row["action_type"] not in BUTTON_ACTIONS:
+            raise ActionError(
+                f"`embedbutton` can't run `{row['action_type']}` commands. "
+                "Allowed actions: " + ", ".join(BUTTON_ACTION_ORDER) + "."
+            )
+        if not label:
+            raise ActionError("The button needs a label.")
+        if len(label) > 80:
+            raise ActionError("Button labels are limited to 80 characters.")
+        if len(title) > 256:
+            raise ActionError("Embed titles are limited to 256 characters.")
+        if not desc:
+            raise ActionError("The embed needs a description.")
+        if len(desc) > MAX_TEXT:
+            raise ActionError(f"Text is limited to {MAX_TEXT} characters.")
+        return f"{command}|{label}|{title}|{desc}"
+
+    async def run(self, message, payload):
+        self.check_cooldown(message)
+        parts = payload.split("|", 3)
+        if len(parts) != 4:
+            raise ActionError("Invalid embedbutton payload.")
+        command, label, title, desc = parts
+        embed = discord.Embed(
+            title=render(title, message)[:256] if title else None,
+            description=render(desc, message),
+            colour=discord.Colour.blurple(),
+        )
+        from buttons import CommandButton
+
+        view = discord.ui.View(timeout=None)
+        view.add_item(CommandButton(command, label))
+        await _send(message, embed=embed, view=view)
+
+
 ACTIONS: dict[str, Action] = {
     a.name: a
     for a in (
@@ -413,6 +515,8 @@ ACTIONS: dict[str, Action] = {
         ReactAction(),
         RandomAction(),
         RoleAction(),
+        GiveRoleAction(),
+        EmbedButtonAction(),
     )
 }
 
@@ -420,7 +524,10 @@ ACTIONS: dict[str, Action] = {
 def describe_actions() -> str:
     lines = [f"`{a.usage}` - {a.description}" for a in ACTIONS.values()]
     lines.append("Placeholders: `{user}` `{username}` `{server}` `{channel}` (filled for the invoking user).")
-    lines.append("`dmusers` and `dmrole` work only in custom commands, not in triggers.")
+    lines.append("`dmusers`, `dmrole` and `embedbutton` work only in custom commands, not in triggers.")
+    lines.append(
+        "`embedbutton` targets must be `reply`, `embed`, `dm`, `random`, `role` or `giverole` commands."
+    )
     lines.append(
         "Restrictions go right after the action name and can be combined: "
         "`--role @Role` (any one role is enough), `--channel #channel`, `--server`. "
