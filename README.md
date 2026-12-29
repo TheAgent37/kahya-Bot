@@ -6,7 +6,7 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 
 - **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
-- **Eight action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle.
+- **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **Role-based bot administration** — the bot owner plus a DB-backed admin list manage content.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
@@ -19,6 +19,7 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 bot.py            Entry point: bot class, extension loading, logging, error handling
 db.py             Database layer: PostgreSQL, MySQL, and SQLite backends behind one async interface
 actions.py        Action types: parse arguments at creation time, execute against a message later
+buttons.py        Persistent embed-button item and interaction adapter for running actions on click
 scope.py          --role / --channel / --server flag parsing and list-filter helpers
 checks.py         admin_only() authorization / permission check
 errors.py         NotAuthorized and OutOfScope exceptions
@@ -27,7 +28,7 @@ schema_sqlite.sql SQLite schema (JSON list columns, INTEGER PRIMARY KEY)
 schema_mysql.sql  MySQL/MariaDB schema (JSON list columns, InnoDB, utf8mb4)
 cogs/
   admin.py        !admin add/remove/list — manages bot admins
-  dynamic.py      !command add/remove/list/actions — runtime custom commands
+  dynamic.py      !command add/remove/list/actions — runtime custom commands and button clicks
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
   utils.py        !ping, !botinfo, !clear (discord.py's default !help is also available)
 tests/
@@ -35,6 +36,7 @@ tests/
   test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
   test_mysql.py      MySQL backend tests with a fake aiomysql driver
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
+  test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
 ```
 
 At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The PostgreSQL and MySQL backends retry the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
@@ -67,20 +69,42 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `react` | `react <emoji> [emoji ...]` | 1–5 emojis; validated at creation time. |
 | `random` | `random <option 1> \| <option 2> \| ...` | At least 2 options. |
 | `role` | `role <@role \| name \| id>` | Toggles a role on the invoking user. Server-only. |
+| `giverole` | `giverole <@role \| name \| id>` | Gives a role to the invoking user and never removes it. Same permission checks as `role`. Server-only. |
+| `embedbutton` | `embedbutton <command> \| <button label> \| <title> \| <description>` | Posts an embed with one persistent button that runs an allowed command as the person who presses it. Commands only. Label 1–80 chars; title optional (max 256); description required (max 2000) and may contain `\|`. |
 
 Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
 
-Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`.
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`. Button clicks also have a 3-second per-user, per-command throttle (`Slow down a little.`).
 
 Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`. In `dmusers` and `dmrole`, placeholders are filled from the invoking user, not each recipient.
 
-`dmusers` and `dmrole` send one DM per recipient with a 1-second pause between sends, then reply with `Delivered: X, failed: Y`. Recipients who cannot be resolved (for example, users who left the server) and closed DMs count as failed without stopping the rest; bots and the invoking user are skipped. Both actions are rejected by `!trigger add`. `dmrole` requires the **Server Members Intent** to be enabled in the Discord Developer Portal (the bot enables it); without it role member lists are empty. Discord may rate-limit or restrict bots that send bulk DMs, so use these actions sparingly.
+`dmusers` and `dmrole` send one DM per recipient with a 1-second pause between sends, then reply with `Delivered: X, failed: Y`. Recipients who cannot be resolved (for example, users who left the server) and closed DMs count as failed without stopping the rest; bots and the invoking user are skipped. Both actions are rejected by `!trigger add`, as is `embedbutton`. `dmrole` requires the **Server Members Intent** to be enabled in the Discord Developer Portal (the bot enables it); without it role member lists are empty. Discord may rate-limit or restrict bots that send bulk DMs, so use these actions sparingly.
 
-`role` refuses to assign:
+`role` and `giverole` refuse to assign:
 
 - `@everyone` and integration-managed roles,
 - roles with any of: Administrator, Manage Server, Manage Roles, Manage Channels, Manage Messages, Manage Webhooks, Manage Threads, Manage Nicknames, Manage Expressions, Manage Events, View Audit Log, Kick Members, Ban Members, Moderate Members, Mute Members, Deafen Members, Move Members, Mention Everyone,
 - roles at or above the bot's own top role.
+
+### Button panels
+
+`embedbutton` posts an embed with one persistent button. When someone presses it, the bot runs the named custom command as the person who pressed it. The command name is stored in the button's `custom_id`, so panels keep working after restarts and need no extra database state.
+
+```
+!command add dogrula giverole Verified
+!command add panel embedbutton dogrula | Verify | Verification | Press the button to get access.
+!panel
+```
+
+- Allowed target actions: `reply`, `embed`, `dm`, `random`, `role`, `giverole`.
+- `react`, `dmusers`, `dmrole`, and `embedbutton` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). `embedbutton` cannot be used in triggers.
+- The command runs as the presser. The identity comes from the Discord interaction itself; no user ID is passed or parsed, and the panel creator's identity or permissions are never used.
+- Replies sent by the button target are ephemeral (visible only to the presser).
+- The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. `role` and `giverole` also re-check dangerous permissions and managed/`@everyone`/non-assignable roles on every click; Discord still rejects role changes above the bot's highest role with a permission error.
+- Label: 1–80 characters. Title: optional, max 256 characters. Description: required, max 2000 characters; it may contain `|`.
+- `!command remove <command>` immediately disables existing panel buttons that target that command (the panel message itself stays until you delete it).
+- Restrict the panel command itself with `--role`/`--channel`: any custom command can be run by everyone in its scope, so an unrestricted panel can be pressed by everyone too.
+- No database schema, environment variable, or dependency changes are needed.
 
 ### Scope restrictions
 
@@ -153,7 +177,7 @@ Patterns are limited to 100 characters. Limits and behavior:
 - Maximum 50 triggers per server.
 - Only the first matching trigger fires per message.
 - Messages that are real commands (e.g. `!ping`) do not fire triggers.
-- The `dmusers` and `dmrole` actions cannot be attached to triggers.
+- The `dmusers`, `dmrole`, and `embedbutton` actions cannot be attached to triggers.
 
 Example:
 
@@ -313,6 +337,7 @@ python tests/test_offline.py     # cogs with fake Discord objects + in-memory fa
 python tests/test_db.py          # backend layer: real SQLite file + fake PostgreSQL wrapper
 python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
+python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; all four exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+Each prints `PASS`/`FAIL` per check and a summary; all five exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
