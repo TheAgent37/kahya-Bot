@@ -3,6 +3,10 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    # Keep SQLite on the mounted volume so data survives container recreation.
+    # environment overrides SQLITE_PATH from .env, even if it is set to bot.db.
+    environment:
+      SQLITE_PATH: /data/kahya.db
     dns:
       - 1.1.1.1
       - 8.8.8.8

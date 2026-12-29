@@ -20,7 +20,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 │   ├── triggers.py        # Message trigger system
 │   └── utils.py           # Utility functions
 ├── Dockerfile              # Container configuration
-├── docker-compose.yml      # SQLite base compose file with /data volume
+├── docker-compose.yml      # SQLite base compose file with /data volume; forces SQLITE_PATH=/data/kahya.db
 ├── docker-compose.postgres.yml  # Overlay joining the external dbnet network
 ├── docker-compose.mysql.yml     # Overlay joining the external dbnet network
 ├── .env.example            # Environment variable template
@@ -154,6 +154,7 @@ Handles restrictions on where and who can use commands/triggers:
 - `DISCORD_TOKEN`: Discord bot token
 - Database connection parameters: host, port, user, password, database name 
 - `DB_TYPE`: `postgres` (default), `sqlite`, or `mysql`
+- `SQLITE_PATH`: SQLite file path when `DB_TYPE=sqlite`; defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db` (environment overrides `.env`)
 - Discord Developer Portal intents: Message Content (required) and Server Members (required for `dmrole`)
 - `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
 - Optional proxy settings for Discord API calls
@@ -164,7 +165,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Containerized with Docker (Python 3.13 Alpine)
 - Runs as non-root `botuser` account
 - Uses PostgreSQL, MySQL, or SQLite (selected by `DB_TYPE`)
-- `docker-compose.yml` is the SQLite base with a `kahya-data:/data` volume; `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
+- `docker-compose.yml` is the SQLite base with a `kahya-data:/data` volume and forces `SQLITE_PATH=/data/kahya.db` (environment overrides `.env`), so the database survives rebuilds and container recreation; `docker compose down -v` deletes the volume and data. `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
 
 ## Extension Points
 
