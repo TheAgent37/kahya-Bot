@@ -26,6 +26,7 @@ from help import (  # noqa: E402
     HelpView,
     KahyaHelp,
     MAX_SELECT_OPTIONS,
+    OTHER_COMMANDS_NAME,
 )
 
 OWNER, USER, OTHER = 101, 102, 103
@@ -185,13 +186,19 @@ async def make_bot():
     await bot.add_cog(Utils())
     await bot.add_cog(Tools())
     await bot.add_cog(Secrets())
-    bot.add_command(make_command("selam", help_text="Custom command."))
+    bot.add_command(make_command("selam", help_text="Hidden dynamic summary."))
     bot.add_command(
         make_command(
             "admin_only_dynamic",
-            help_text="Custom command.",
+            help_text="Hidden dynamic summary.",
             checks=[lambda ctx: ctx.author.id == OWNER],
         )
+    )
+    bot.add_command(
+        make_command("mystery", help_text="Arbitrary dynamic help that must stay hidden.")
+    )
+    bot.add_command(
+        make_command("plain", help_text="Plain command.", dynamic=False)
     )
     return bot
 
@@ -238,7 +245,11 @@ async def main():
         and "`ping`" in fields["Utils"]
         and "`ping`" not in fields["Custom Commands"]
         and "`selam`" in fields[CUSTOM_COMMANDS_NAME]
+        and "`mystery`" in fields[CUSTOM_COMMANDS_NAME]
         and "admin_only_dynamic" not in fields[CUSTOM_COMMANDS_NAME]
+        and OTHER_COMMANDS_NAME in fields
+        and "`plain`" in fields[OTHER_COMMANDS_NAME]
+        and "`plain`" not in fields[CUSTOM_COMMANDS_NAME]
         and "`help`" not in " ".join(fields.values()),
         fields,
     )
@@ -260,6 +271,7 @@ async def main():
         and "Utils" in labels
         and "Tools" in labels
         and CUSTOM_COMMANDS_NAME in labels
+        and OTHER_COMMANDS_NAME in labels
         and "Secrets" not in labels,
         labels,
     )
@@ -278,7 +290,7 @@ async def main():
         owner_fields,
     )
 
-    bot.add_command(make_command("late", help_text="Custom command."))
+    bot.add_command(make_command("late"))
     out_late = await invoke(bot, channel, user, "?help")
     late_fields = field_map(out_late[0][1]["embed"])
     check(
@@ -329,14 +341,29 @@ async def main():
     out_custom = await invoke(bot, channel, user, "?help Custom Commands")
     custom_embed = out_custom[0][1]["embed"]
     check(
-        "custom command category can be opened by name and avoids repeated fallback text",
+        "custom command category lists runtime commands and hides their help summaries",
         custom_embed.title == CUSTOM_COMMANDS_NAME
         and "Custom commands created at runtime." in custom_embed.description
         and "`?selam`" in custom_embed.description
         and "`?late`" in custom_embed.description
+        and "`?mystery`" in custom_embed.description
         and "admin_only_dynamic" not in custom_embed.description
-        and "Custom command." not in custom_embed.description,
+        and "`?plain`" not in custom_embed.description
+        and "Hidden dynamic summary." not in custom_embed.description
+        and "Arbitrary dynamic help that must stay hidden."
+        not in custom_embed.description,
         custom_embed.description,
+    )
+
+    out_other = await invoke(bot, channel, user, "?help Other Commands")
+    other_embed = out_other[0][1]["embed"]
+    check(
+        "non-dynamic non-cog commands are listed under Other Commands",
+        other_embed.title == OTHER_COMMANDS_NAME
+        and "`?plain`" in other_embed.description
+        and "Plain command." in other_embed.description
+        and "`?selam`" not in other_embed.description,
+        other_embed.description,
     )
 
     out_missing = await invoke(bot, channel, user, "?help nonexistent")
@@ -415,9 +442,7 @@ async def main():
 
     # Many commands and many categories stay within Discord embed/select limits.
     for index in range(220):
-        bot.add_command(
-            make_command(f"bulk_command_{index:03d}", help_text="Custom command.")
-        )
+        bot.add_command(make_command(f"bulk_command_{index:03d}"))
     out_bulk = await invoke(bot, channel, user, "?help")
     bulk_embed = out_bulk[0][1]["embed"]
     bulk_fields = field_map(bulk_embed)

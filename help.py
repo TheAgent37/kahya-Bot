@@ -34,12 +34,13 @@ OVERVIEW_DESCRIPTION = "Browse the commands below, or pick a category from the m
 ERROR_TITLE = "Help error"
 CUSTOM_COMMANDS_NAME = "Custom Commands"
 CUSTOM_COMMANDS_DESCRIPTION = "Custom commands created at runtime."
+OTHER_COMMANDS_NAME = "Other Commands"
+OTHER_COMMANDS_DESCRIPTION = "Commands registered directly on the bot."
 NO_COMMANDS = "No commands available."
 NO_SUBCOMMANDS = "No subcommands available."
 NO_DESCRIPTION = "No description available."
 USAGE_FIELD = "Usage"
 ALIASES_FIELD = "Aliases"
-DYNAMIC_COMMAND_HELP = "Custom command."
 SELECT_PLACEHOLDER = "Choose a category..."
 SELECT_EXPIRED_PLACEHOLDER = "Help menu expired."
 MENU_NOT_FOR_YOU = "This help menu isn't for you."
@@ -131,8 +132,7 @@ def _build_description(
 
 
 def _command_summary(command: commands.Command) -> str:
-    help_text = (command.help or "").strip()
-    if help_text == DYNAMIC_COMMAND_HELP:
+    if command.extras.get("dynamic"):
         return ""
     if command.brief:
         return command.brief.strip()
@@ -214,9 +214,11 @@ class KahyaHelp(commands.HelpCommand):
                 )
             )
 
-        custom_commands = [
+        cogless = [
             c for c in mapping.get(None, []) if not self._is_help_command(c)
         ]
+        custom_commands = [c for c in cogless if c.extras.get("dynamic")]
+        other_commands = [c for c in cogless if not c.extras.get("dynamic")]
         visible_custom = await self.filter_commands(custom_commands, sort=True)
         categories.append(HelpCategory("custom", CUSTOM_COMMANDS_NAME))
         fields.append(
@@ -227,6 +229,17 @@ class KahyaHelp(commands.HelpCommand):
                 ),
             )
         )
+        visible_other = await self.filter_commands(other_commands, sort=True)
+        if visible_other:
+            categories.append(HelpCategory("other", OTHER_COMMANDS_NAME))
+            fields.append(
+                (
+                    OTHER_COMMANDS_NAME,
+                    _join_inline_code(
+                        [c.name for c in visible_other], EMBED_FIELD_VALUE_LIMIT
+                    ),
+                )
+            )
 
         embed = discord.Embed(
             title=OVERVIEW_TITLE,
@@ -282,7 +295,9 @@ class KahyaHelp(commands.HelpCommand):
         commands_list = [
             c
             for c in self.context.bot.commands
-            if c.cog is None and not self._is_help_command(c)
+            if c.cog is None
+            and not self._is_help_command(c)
+            and c.extras.get("dynamic")
         ]
         visible = await self.filter_commands(commands_list, sort=True)
         description = _build_description(
@@ -293,6 +308,24 @@ class KahyaHelp(commands.HelpCommand):
             more_label="commands",
         )
         return self._base_embed(CUSTOM_COMMANDS_NAME, description)
+
+    async def build_other_commands_embed(self) -> discord.Embed:
+        commands_list = [
+            c
+            for c in self.context.bot.commands
+            if c.cog is None
+            and not self._is_help_command(c)
+            and not c.extras.get("dynamic")
+        ]
+        visible = await self.filter_commands(commands_list, sort=True)
+        description = _build_description(
+            OTHER_COMMANDS_DESCRIPTION,
+            [self._command_entry(c) for c in visible],
+            NO_COMMANDS,
+            limit=EMBED_DESCRIPTION_LIMIT,
+            more_label="commands",
+        )
+        return self._base_embed(OTHER_COMMANDS_NAME, description)
 
     async def build_group_embed(self, group: commands.Group) -> discord.Embed:
         visible = await self.filter_commands(group.commands, sort=True)
@@ -344,6 +377,8 @@ class KahyaHelp(commands.HelpCommand):
     async def build_category_embed(self, category: HelpCategory) -> discord.Embed:
         if category.kind == "custom":
             return await self.build_custom_commands_embed()
+        if category.kind == "other":
+            return await self.build_other_commands_embed()
         cog = self.context.bot.get_cog(category.cog_name or category.label)
         if cog is None:
             return self.build_error_embed(
@@ -377,19 +412,26 @@ class KahyaHelp(commands.HelpCommand):
         embed = await self.build_custom_commands_embed()
         await self._send_embed(embed)
 
+    async def send_other_commands_help(self) -> None:
+        embed = await self.build_other_commands_embed()
+        await self._send_embed(embed)
+
     async def send_error_message(self, error: str) -> None:
         await self._send_embed(self.build_error_embed(error))
 
     async def command_callback(
         self, ctx: commands.Context, /, *, command: str | None = None
     ) -> None:
-        if (
-            command is not None
-            and command.strip().casefold() == CUSTOM_COMMANDS_NAME.casefold()
-        ):
-            await self.prepare_help_command(ctx, command)
-            await self.send_custom_commands_help()
-            return
+        if command is not None:
+            topic = command.strip().casefold()
+            if topic == CUSTOM_COMMANDS_NAME.casefold():
+                await self.prepare_help_command(ctx, command)
+                await self.send_custom_commands_help()
+                return
+            if topic == OTHER_COMMANDS_NAME.casefold():
+                await self.prepare_help_command(ctx, command)
+                await self.send_other_commands_help()
+                return
         await super().command_callback(ctx, command=command)
 
 
