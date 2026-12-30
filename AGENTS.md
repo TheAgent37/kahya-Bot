@@ -49,8 +49,8 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Stores commands in `dynamic_commands` table
    - Supports multiple action types via factory pattern
    - Implements scope checking for role/channel/server restrictions, shared by prefix commands and button clicks
-   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`
-   - `handle_button()` defers the interaction, throttles per user/command for 3 seconds, loads the command row (including scope) from the DB, re-checks scope and the button action whitelist, then runs the target action for the presser through `buttons.InteractionMessage` (ephemeral replies, `button:<name>` logs)
+   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`; the `custom_id` is `kahya:eb:<target>:<panel>`
+   - `handle_button()` defers the interaction, throttles per user/target for 3 seconds, and loads both rows from the DB. Both must exist and the panel must still be an `embedbutton`. It checks the panel scope, then the target scope and action whitelist, and runs the target as the presser through `buttons.InteractionMessage` (ephemeral replies, `button:<name>` logs).
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)

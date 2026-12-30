@@ -90,7 +90,7 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 
 ### Button panels
 
-`embedbutton` posts an embed with one persistent button. When someone presses it, the bot runs the named custom command as the person who pressed it. The command name is stored in the button's `custom_id`, so panels keep working after restarts and need no extra database state.
+`embedbutton` posts an embed with one persistent button. When someone presses it, the bot runs the named custom command as the person who pressed it. The target and panel command names are stored in the button's `custom_id`, so panels keep working after restarts and need no extra database state.
 
 ```
 !command add dogrula giverole Verified
@@ -102,10 +102,10 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 - `react`, `dmusers`, `dmrole`, and `embedbutton` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). `embedbutton` cannot be used in triggers.
 - The command runs as the presser. The identity comes from the Discord interaction itself; no user ID is passed or parsed, and the panel creator's identity or permissions are never used.
 - Replies sent by the button target are ephemeral (visible only to the presser).
-- The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). A role at or above the bot's highest role is therefore rejected with `I can't assign that role.` before Discord is called; a `discord.Forbidden` response from Discord maps to the error `I don't have permission to change that role.`; `role` then toggles the role, while `giverole` only adds it if the presser does not already have it.
+- Both `role` and `giverole` re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). A role at or above the bot's highest role is therefore rejected with `I can't assign that role.` before Discord is called; a `discord.Forbidden` response from Discord maps to the error `I don't have permission to change that role.`; `role` then toggles the role, while `giverole` only adds it if the presser does not already have it.
 - Label: 1–80 characters. Title: optional, max 256 characters. Description: required, max 2000 characters; it may contain `|`.
-- `!command remove <command>` immediately disables existing panel buttons that target that command (the panel message itself stays until you delete it).
-- Restrict the panel command itself with `--role`/`--channel`: any custom command can be run by everyone in its scope, so an unrestricted panel can be pressed by everyone too.
+- Removing either the panel or target command, or changing the panel to an action other than `embedbutton`, disables its existing buttons. The panel message itself stays until you delete it.
+- On every click, the presser must pass both the panel command's scope and the target command's scope (`--role`, `--channel`, `--server`). The panel scope is checked first.
 - No database schema, environment variable, or dependency changes are needed.
 
 ### Scope restrictions

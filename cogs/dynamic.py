@@ -12,6 +12,7 @@ from actions import (
     NAME_RE,
     NO_MENTIONS,
     ActionError,
+    EmbedButtonAction,
     describe_actions,
 )
 from buttons import CommandButton, InteractionMessage
@@ -105,7 +106,10 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 await ctx.send("This command uses an unknown action type.")
                 return
             try:
-                await action.run(ctx.message, row["reply_text"])
+                if isinstance(action, EmbedButtonAction):
+                    await action.run(ctx.message, row["reply_text"], panel_name=name)
+                else:
+                    await action.run(ctx.message, row["reply_text"])
             except ActionError as exc:
                 await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
 
@@ -128,7 +132,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             logger.exception("Failed to send button response")
         return None
 
-    async def handle_button(self, interaction, name: str) -> None:
+    async def handle_button(self, interaction, name: str, panel_name: str) -> None:
         """Run the target command as the presser of a persistent button."""
         try:
             await interaction.response.defer(ephemeral=True)
@@ -160,29 +164,34 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         _last_button_use[key] = now
 
         try:
-            row = await self.bot.db.fetchrow(
-                "SELECT action_type, reply_text, guild_id, required_roles, channel_ids "
-                "FROM dynamic_commands WHERE name = $1",
+            rows = await self.bot.db.fetch(
+                "SELECT name, action_type, reply_text, guild_id, required_roles, channel_ids "
+                "FROM dynamic_commands WHERE name IN ($1, $2)",
+                panel_name,
                 name,
             )
         except Exception:
-            logger.exception("Failed to load button command %s", name)
+            logger.exception("Failed to load panel %s or button target %s", panel_name, name)
             await self._button_reply(
                 interaction, "Something went wrong while running that command."
             )
             await self.bot.write_log("ERROR", f"button:{name}", user.id)
             return
-        if row is None:
+        commands_by_name = {row["name"]: row for row in rows}
+        panel = commands_by_name.get(panel_name)
+        target = commands_by_name.get(name)
+        if panel is None or target is None or panel["action_type"] != "embedbutton":
             await self._button_reply(interaction, "This button is no longer available.")
             return
 
-        scope = CommandScope(
-            row["guild_id"],
-            set(row["required_roles"] or ()),
-            set(row["channel_ids"] or ()),
-        )
         try:
-            _check_scope(scope, guild, interaction.channel, user)
+            for row in (panel, target):
+                scope = CommandScope(
+                    row["guild_id"],
+                    set(row["required_roles"] or ()),
+                    set(row["channel_ids"] or ()),
+                )
+                _check_scope(scope, guild, interaction.channel, user)
         except OutOfScope:
             await self._button_reply(interaction, "This isn't available here.")
             return
@@ -190,14 +199,14 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             await self._button_reply(interaction, "You don't have the required role.")
             return
 
-        action_type = row["action_type"]
+        action_type = target["action_type"]
         if action_type not in BUTTON_ACTIONS or action_type not in ACTIONS:
             await self._button_reply(interaction, "This button is no longer available.")
             return
 
         message = InteractionMessage(interaction, name)
         try:
-            await ACTIONS[action_type].run(message, row["reply_text"])
+            await ACTIONS[action_type].run(message, target["reply_text"])
         except ActionError as exc:
             await self._button_reply(interaction, str(exc))
             await self.bot.write_log("WARNING", f"button:{name}", user.id)
