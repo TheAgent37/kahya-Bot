@@ -78,7 +78,7 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 
 Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
 
-Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`. For button clicks the action cooldown is tracked per target command (each panel has a single button that runs one target command). Button clicks also have a 3-second per-user, per-command throttle (`Slow down a little.`).
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. `dmrole` starts its action cooldown only when it attempts to send DMs. A call blocked by an action cooldown returns `Try again in Ns.`. For button clicks the action cooldown is tracked per target command (each panel has a single button that runs one target command). Button clicks also have a 3-second per-user, per-command throttle (`Slow down a little.`).
 
 Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`. In `dmusers` and `dmrole`, placeholders are filled from the invoking user, not each recipient.
 

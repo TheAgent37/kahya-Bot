@@ -16,7 +16,7 @@ from discord.ext import commands
 NO_MENTIONS = discord.AllowedMentions.none()
 MAX_TEXT = 2000
 MAX_BULK_USERS = 25
-MAX_ROLE_DM_MEMBERS = 50
+MAX_ROLE_DM_RECIPIENTS = 50
 BULK_DM_DELAY = 1.0     # seconds between direct messages in bulk actions
 NAME_PATTERN = r"[a-z0-9_-]{1,32}"
 NAME_RE = re.compile(rf"^{NAME_PATTERN}$")
@@ -298,7 +298,6 @@ class DmRoleAction(Action):
         return f"{role.id}|{text}"
 
     async def run(self, message, payload):
-        self.check_cooldown(message)
         role_part, sep, text = payload.partition("|")
         role_part = role_part.strip()
         if not sep or not text or not role_part.isascii() or not role_part.isdigit():
@@ -314,14 +313,15 @@ class DmRoleAction(Action):
             for member in role.members
             if member.id != message.author.id and not getattr(member, "bot", False)
         ]
-        if len(targets) > MAX_ROLE_DM_MEMBERS:
+        if len(targets) > MAX_ROLE_DM_RECIPIENTS:
             raise ActionError(
                 f"That role has too many recipients ({len(targets)}); "
-                f"the limit is {MAX_ROLE_DM_MEMBERS}."
+                f"the limit is {MAX_ROLE_DM_RECIPIENTS}."
             )
         if not targets:
             await _send(message, "No one to message in that role.")
             return
+        self.check_cooldown(message)
         await _send_bulk_dm(message, targets, text)
 
 

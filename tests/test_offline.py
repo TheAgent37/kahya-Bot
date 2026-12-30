@@ -485,11 +485,10 @@ async def main():
 
     big_role.members.extend(skipped_members)
     reset_command_cooldowns(bot)
-    actions_mod._last_action_run.clear()
     out, _ = await say(bot, "!bigdm", user, a1)
     check(
-        "dmrole reports the actual recipient count when rejecting a role with bots and the invoker",
-        out and "too many recipients (51)" in out[0]
+        "dmrole rejects an oversized role again without starting the action cooldown",
+        out == ["That role has too many recipients (51); the limit is 50."]
         and all(member.send.await_count == 0 for member in big_role.members),
         out,
     )
@@ -503,6 +502,36 @@ async def main():
         "dmrole reports when the role has no eligible recipients",
         out == ["No one to message in that role."]
         and all(member.send.await_count == 0 for member in skipped_members),
+        out,
+    )
+
+    empty_role = FakeRole(10**15 + 8305, "EmptyRole", members=[])
+    gA._roles[empty_role.id] = empty_role
+    await say(bot, f"!command add emptydm dmrole {empty_role.id} | hi", admin, a1)
+    actions_mod._last_action_run.clear()
+    dm_counts = [member.send.await_count for member in role_dm.members]
+    out, _ = await say(bot, "!emptydm", user, a1)
+    check(
+        "dmrole reports an empty role without sending DMs",
+        out == ["No one to message in that role."]
+        and [member.send.await_count for member in role_dm.members] == dm_counts,
+        out,
+    )
+
+    reset_command_cooldowns(bot)
+    dm_a.send.reset_mock()
+    out, _ = await say(bot, "!announce", user, a1)
+    check(
+        "dmrole can send immediately after a run with an empty role",
+        out == ["Delivered: 2, failed: 1"] and dm_a.send.await_count == 1,
+        out,
+    )
+
+    reset_command_cooldowns(bot)
+    out, _ = await say(bot, "!announce", user, a1)
+    check(
+        "dmrole enforces the action cooldown after sending",
+        out and out[0].startswith("Try again in ") and dm_a.send.await_count == 1,
         out,
     )
 
