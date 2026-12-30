@@ -1,12 +1,36 @@
 services:
   bot:
     build: .
+    pull_policy: build
     restart: unless-stopped
-    env_file: .env
-    # Keep SQLite on the mounted volume so data survives container recreation.
-    # environment overrides SQLITE_PATH from .env, even if it is set to bot.db.
+    # Optional: .env is loaded if present, but not required (e.g. Portainer).
+    env_file:
+      - path: .env
+        required: false
     environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN}
+      DB_TYPE: ${DB_TYPE:-sqlite}
+      # Keep SQLite on the mounted volume so data survives container recreation.
+      # environment overrides SQLITE_PATH from .env, even if it is set to bot.db.
       SQLITE_PATH: /data/kahya.db
+      BOT_PREFIX: ${BOT_PREFIX:-!}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+      OWNER_IDS: ${OWNER_IDS:-}
+      DISCORD_PROXY: ${DISCORD_PROXY:-}
+      # PostgreSQL (only used when DB_TYPE=postgres)
+      DB_HOST: ${DB_HOST:-}
+      DB_PORT: ${DB_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-botuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-botdb}
+      DB_POOL_MAX: ${DB_POOL_MAX:-2}
+      # MySQL (only used when DB_TYPE=mysql)
+      MYSQL_HOST: ${MYSQL_HOST:-mysql}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_USER: ${MYSQL_USER:-botuser}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-}
+      MYSQL_DB: ${MYSQL_DB:-botdb}
+      MYSQL_POOL_MAX: ${MYSQL_POOL_MAX:-2}
     dns:
       - 1.1.1.1
       - 8.8.8.8
