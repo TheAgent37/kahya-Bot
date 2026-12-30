@@ -1,11 +1,20 @@
 import logging
-import re
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import discord
 from discord.ext import commands
 
-from actions import ACTIONS, NO_MENTIONS, ActionError, describe_actions
+from actions import (
+    ACTIONS,
+    BUTTON_ACTIONS,
+    NAME_RE,
+    NO_MENTIONS,
+    ActionError,
+    describe_actions,
+)
+from buttons import CommandButton, InteractionMessage
 from checks import admin_only, is_admin
 from errors import OutOfScope
 from scope import (
@@ -19,7 +28,9 @@ from scope import (
 
 logger = logging.getLogger("bot.dynamic")
 
-NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+BUTTON_THROTTLE = 3.0
+MAX_BUTTON_THROTTLE_ENTRIES = 5000
+_last_button_use: dict[tuple[int, str], float] = {}
 
 
 @dataclass(slots=True)
@@ -27,6 +38,20 @@ class CommandScope:
     guild_id: int | None = None
     role_ids: set[int] = field(default_factory=set)
     channel_ids: set[int] = field(default_factory=set)
+
+
+def _check_scope(scope, guild, channel, member) -> None:
+    """Raise the same check failures for prefix commands and button presses."""
+    if scope is None:
+        return
+    if scope.guild_id is not None and (guild is None or guild.id != scope.guild_id):
+        raise OutOfScope()
+    if not channel_allowed(channel, scope.channel_ids):
+        raise OutOfScope()
+    if scope.role_ids:
+        held = {r.id for r in getattr(member, "roles", [])}
+        if not held & scope.role_ids:
+            raise commands.MissingAnyRole(sorted(scope.role_ids))
 
 
 class Dynamic(commands.Cog):
@@ -47,9 +72,11 @@ class Dynamic(commands.Cog):
                 row["name"], row["guild_id"], row["required_roles"], row["channel_ids"]
             ):
                 logger.warning("Skipped dynamic command %r (name conflict)", row["name"])
+        self.bot.add_dynamic_items(CommandButton)
         logger.info("Registered %d dynamic commands", len(self._registered))
 
     async def cog_unload(self) -> None:
+        self.bot.remove_dynamic_items(CommandButton)
         for name in list(self._registered):
             self._unregister(name)
 
@@ -80,21 +107,109 @@ class Dynamic(commands.Cog):
 
     def _make_check(self, name: str):
         def predicate(ctx: commands.Context) -> bool:
-            scope = self._scopes.get(name)
-            if scope is None:
-                return True
-            # Wrong server/channel: pretend the command doesn't exist here.
-            if scope.guild_id is not None and (ctx.guild is None or ctx.guild.id != scope.guild_id):
-                raise OutOfScope()
-            if not channel_allowed(ctx.channel, scope.channel_ids):
-                raise OutOfScope()
-            if scope.role_ids:
-                held = {r.id for r in getattr(ctx.author, "roles", [])}
-                if not held & scope.role_ids:
-                    raise commands.MissingAnyRole(sorted(scope.role_ids))
+            _check_scope(self._scopes.get(name), ctx.guild, ctx.channel, ctx.author)
             return True
 
         return predicate
+
+    async def _button_reply(self, interaction, content=None, **kwargs):
+        kwargs.setdefault("allowed_mentions", NO_MENTIONS)
+        try:
+            return await interaction.followup.send(content, ephemeral=True, **kwargs)
+        except discord.NotFound:
+            logger.info("Button interaction expired for %s", interaction.id)
+        except discord.HTTPException:
+            logger.exception("Failed to send button response")
+        return None
+
+    async def handle_button(self, interaction, name: str) -> None:
+        """Run the target command as the presser of a persistent button."""
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.NotFound:
+            logger.info("Button interaction expired for %s", interaction.id)
+            return
+        except discord.HTTPException:
+            logger.exception("Failed to defer button interaction")
+            return
+
+        guild = interaction.guild
+        if guild is None:
+            await self._button_reply(interaction, "This only works in a server.")
+            return
+
+        user = interaction.user
+        now = time.monotonic()
+        key = (user.id, name)
+        last = _last_button_use.get(key)
+        if last is not None and now - last < BUTTON_THROTTLE:
+            await self._button_reply(interaction, "Slow down a little.")
+            return
+        if len(_last_button_use) >= MAX_BUTTON_THROTTLE_ENTRIES:
+            cutoff = now - BUTTON_THROTTLE
+            for stale in [k for k, t in _last_button_use.items() if t <= cutoff]:
+                del _last_button_use[stale]
+            if len(_last_button_use) >= MAX_BUTTON_THROTTLE_ENTRIES:
+                _last_button_use.clear()
+        _last_button_use[key] = now
+
+        try:
+            row = await self.bot.db.fetchrow(
+                "SELECT action_type, reply_text, guild_id, required_roles, channel_ids "
+                "FROM dynamic_commands WHERE name = $1",
+                name,
+            )
+        except Exception:
+            logger.exception("Failed to load button command %s", name)
+            await self._button_reply(
+                interaction, "Something went wrong while running that command."
+            )
+            await self.bot.write_log("ERROR", f"button:{name}", user.id)
+            return
+        if row is None:
+            await self._button_reply(interaction, "This button is no longer available.")
+            return
+
+        scope = CommandScope(
+            row["guild_id"],
+            set(row["required_roles"] or ()),
+            set(row["channel_ids"] or ()),
+        )
+        try:
+            _check_scope(scope, guild, interaction.channel, user)
+        except OutOfScope:
+            await self._button_reply(interaction, "This isn't available here.")
+            return
+        except commands.MissingAnyRole:
+            await self._button_reply(interaction, "You don't have the required role.")
+            return
+
+        action_type = row["action_type"]
+        if action_type not in BUTTON_ACTIONS or action_type not in ACTIONS:
+            await self._button_reply(interaction, "This button is no longer available.")
+            return
+
+        message = InteractionMessage(interaction, name)
+        try:
+            await ACTIONS[action_type].run(message, row["reply_text"])
+        except ActionError as exc:
+            await self._button_reply(interaction, str(exc))
+            await self.bot.write_log("WARNING", f"button:{name}", user.id)
+            return
+        except discord.NotFound:
+            logger.info("Button interaction expired while running %s", name)
+            return
+        except Exception:
+            logger.exception("Button command %s failed", name)
+            await self.bot.write_log("ERROR", f"button:{name}", user.id)
+            await self._button_reply(
+                interaction, "Something went wrong while running that command."
+            )
+            return
+
+        if not message.channel.sent:
+            await self._button_reply(interaction, "Done.")
+        await self.bot.write_log("INFO", f"button:{name}", user.id)
 
     def _register(self, name: str, guild_id=None, role_ids=(), channel_ids=()) -> bool:
         if not self._is_free(name):

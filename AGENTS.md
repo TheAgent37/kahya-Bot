@@ -11,6 +11,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ├── bot.py                  # Main bot application and setup
 ├── schema.sql              # Database schema definitions  
 ├── actions.py              # Action types for commands/triggers
+├── buttons.py              # Persistent embed-button item and interaction adapter
 ├── checks.py               # Authorization and access control
 ├── errors.py               # Custom exceptions
 ├── scope.py                # Scope and restriction handling
@@ -45,7 +46,9 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 2. **Dynamic Commands Cog**: 
    - Stores commands in `dynamic_commands` table
    - Supports multiple action types via factory pattern
-   - Implements scope checking for role/channel/server restrictions
+   - Implements scope checking for role/channel/server restrictions, shared by prefix commands and button clicks
+   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`
+   - `handle_button()` defers the interaction, throttles per user/command for 3 seconds, loads the command row (including scope) from the DB, re-checks scope and the button action whitelist, then runs the target action for the presser through `buttons.InteractionMessage` (ephemeral replies, `button:<name>` logs)
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)
@@ -101,8 +104,10 @@ Actions define what happens when commands or triggers are executed:
 - **ReactAction**: Add reactions to triggering message
 - **RandomAction**: Choose random option from list
 - **RoleAction**: Toggle a role for the user (with permission checks)
+- **GiveRoleAction**: Give a non-privileged role to the user and never remove it; shares role validation with `RoleAction` and re-checks dangerous permissions and assignability at run time
+- **EmbedButtonAction**: Post an embed with one persistent button that runs an allowed target command as the presser; allowed targets are `reply`, `embed`, `dm`, `random`, `role`, `giverole` (commands only)
 
-Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message.
+Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message. `embedbutton` also sets `allow_in_triggers = False`.
 
 ## Authorization System (checks.py)
 
@@ -130,7 +135,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Implements scope validation during command execution  
 - Server admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
 - Commands added by non-owner admins are always stored with their server's `guild_id`; only the bot owner can create a global (`guild_id` NULL) command
-- Dynamic command callbacks have a 3-second per-user cooldown; `dm`, `dmusers`, `dmrole`, and `role` actions additionally enforce per-user cooldowns (`ACTION_COOLDOWNS` in `actions.py`: 30 s, 120 s, 120 s, 10 s)
+- Dynamic command callbacks have a 3-second per-user cooldown; `dm`, `dmusers`, `dmrole`, `role`, `giverole`, and `embedbutton` actions additionally enforce per-user cooldowns (`ACTION_COOLDOWNS` in `actions.py`: 30 s, 120 s, 120 s, 10 s, 10 s, 10 s). Button clicks also have a 3-second per-user, per-command throttle.
 
 ### Trigger Matching
 - Supports multiple pattern matching types:
@@ -139,13 +144,14 @@ Handles restrictions on where and who can use commands/triggers:
 - Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
 - Per-trigger per-channel cooldown (5 seconds)
 - Maximum 50 triggers per server
-- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`) are rejected by `!trigger add` and skipped by the message listener
+- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`, `embedbutton`) are rejected by `!trigger add` and skipped by the message listener
 - Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
 
 ### Security
 - Role permission validation for sensitive actions
 - Escaping of user input in messages  
 - Prevention of dangerous role assignments
+- Persistent buttons always run as the presser with per-click scope/role re-checks and a strict target-action whitelist; all button replies are ephemeral and use `allowed_mentions=none`
 - Rate limiting on trigger execution
 
 ## Environment Setup
