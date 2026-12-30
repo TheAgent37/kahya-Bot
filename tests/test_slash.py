@@ -9,10 +9,13 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 with patch("dotenv.load_dotenv"):
     import bot as botmod
+
+from errors import OutOfScope
 
 
 GUILD, CHANNEL, ROLE = (10**15 + n for n in (1, 2, 3))
@@ -156,6 +159,55 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("can't use", interaction.followup.send.await_args.kwargs["content"])
                 else:
                     self.assertEqual(self.bot.db.fetchval.await_args.args[5], result)
+
+    async def test_unauthorized_hybrid_command_replies_privately_even_when_deferred(self):
+        interaction = self.make_interaction("admin", [{"name": "list", "type": 1}], user_id=USER)
+        await self.bot.tree._call(interaction)
+        await asyncio.sleep(0)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        interaction.response.send_message.assert_not_awaited()
+        reply = interaction.followup.send.await_args
+        self.assertEqual(reply.args[0], "You can't use this command.")
+        self.assertTrue(reply.kwargs["ephemeral"])
+        self.assertIn(("WARNING", "admin list", USER), [c.args[1:] for c in self.bot.db.execute.await_args_list])
+
+    async def test_wrapped_scope_error_responds_before_logging(self):
+        interaction = self.make_interaction("clear", user_id=USER)
+        error = commands.HybridCommandError(
+            app_commands.CommandInvokeError(self.bot.tree.get_command("clear"), OutOfScope())
+        )
+        ctx = await commands.Context.from_interaction(interaction)
+
+        async def assert_replied(*args):
+            interaction.response.send_message.assert_awaited_once()
+
+        with patch.object(self.bot, "write_log", new=AsyncMock(side_effect=assert_replied)) as log:
+            await self.bot.on_command_error(ctx, error)
+        reply = interaction.response.send_message.await_args
+        self.assertEqual(reply.args[0], "Unknown command.")
+        self.assertTrue(reply.kwargs["ephemeral"])
+        log.assert_awaited_once_with("WARNING", "clear", USER)
+
+    async def test_unhandled_slash_error_logs_original_traceback_and_replies_privately(self):
+        interaction = self.make_interaction("command", [{"name": "list", "type": 1}])
+        failure = RuntimeError("database unavailable")
+        self.bot.db.fetch.side_effect = failure
+        with patch.object(botmod.logger, "error") as error_log:
+            await self.bot.tree._call(interaction)
+            await asyncio.sleep(0)
+        reply = interaction.followup.send.await_args
+        self.assertEqual(reply.args[0], "Something went wrong while running that command.")
+        self.assertTrue(reply.kwargs["ephemeral"])
+        self.assertIs(error_log.call_args.kwargs["exc_info"], failure)
+        self.assertIsNotNone(failure.__traceback__)
+        self.assertIn(("ERROR", "command list", OWNER), [c.args[1:] for c in self.bot.db.execute.await_args_list])
+
+    async def test_stale_application_command_gets_private_unknown_command_reply(self):
+        interaction = self.make_interaction("stale", user_id=USER)
+        await self.bot.tree._dispatch_error(interaction, app_commands.CommandNotFound("stale", []))
+        reply = interaction.response.send_message.await_args
+        self.assertEqual(reply.args[0], "Unknown command.")
+        self.assertTrue(reply.kwargs["ephemeral"])
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timezone
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
@@ -80,12 +81,16 @@ class Bot(commands.Bot):
         )
         self.start_time = datetime.now(timezone.utc)
         self.log_retention_days = _log_retention_days()
+        self.tree.on_error = self.on_app_command_error
 
     async def get_context(self, origin, /, *, cls=KahyaContext) -> commands.Context:
         ctx = await super().get_context(origin, cls=cls)
         # Hybrid commands dispatch on_command (which writes to the DB) before their checks.
         if ctx.interaction is not None and not ctx.interaction.response.is_done():
-            await ctx.defer(ephemeral=True)
+            try:
+                await ctx.defer(ephemeral=True)
+            except discord.HTTPException as exc:
+                raise app_commands.CommandInvokeError(ctx.interaction.command, exc) from exc
         return ctx
 
     async def setup_hook(self) -> None:
@@ -135,22 +140,51 @@ class Bot(commands.Bot):
         await self.write_log("INFO", ctx.command.qualified_name, ctx.author.id)
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
-        if isinstance(error, commands.CommandNotFound) or ctx.command is None:
+        if ctx.command is None:
             return
-        if isinstance(error, OutOfScope):  # wrong server/channel: behave as if it doesn't exist
-            return
-        if isinstance(error, NotAuthorized):  # unauthorized users are ignored silently
-            await self.write_log("WARNING", ctx.command.qualified_name, ctx.author.id)
+        await self._handle_command_error(
+            error, ctx.command.qualified_name, ctx.author.id, ctx=ctx, interaction=ctx.interaction,
+        )
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError,
+    ) -> None:
+        command = interaction.command
+        name = command.qualified_name if command is not None else (interaction.data or {}).get("name")
+        await self._handle_command_error(error, name, interaction.user.id, interaction=interaction)
+
+    async def _handle_command_error(
+        self, error: Exception, name: str | None, user_id: int, *,
+        ctx: commands.Context | None = None, interaction: discord.Interaction | None = None,
+    ) -> None:
+        while isinstance(error, (commands.HybridCommandError, app_commands.CommandInvokeError)):
+            error = error.original
+        unknown = isinstance(error, (commands.CommandNotFound, app_commands.CommandNotFound, OutOfScope))
+        if interaction is None and unknown:
             return
 
-        original = getattr(error, "original", error)
-        name = ctx.command.qualified_name
-        is_user_error = isinstance(error, USER_ERRORS)
-        await self.write_log("WARNING" if is_user_error else "ERROR", name, ctx.author.id)
+        is_user_error = unknown or isinstance(
+            error, (*USER_ERRORS, app_commands.CheckFailure, app_commands.TransformerError),
+        )
+        level = "WARNING" if is_user_error else "ERROR"
+        if interaction is None:
+            await self.write_log(level, name, user_id)
+            if isinstance(error, NotAuthorized):
+                return
 
-        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument,
-                              commands.BadUnionArgument, commands.TooManyArguments)):
-            msg = f"Usage: `{ctx.prefix}{name} {ctx.command.signature}`".replace("  ", " ")
+        if unknown:
+            msg = "Unknown command."
+        elif isinstance(error, NotAuthorized):
+            msg = "You can't use this command."
+        elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument,
+                                commands.BadUnionArgument, commands.TooManyArguments,
+                                app_commands.TransformerError)):
+            if interaction is not None:
+                parameters = getattr(interaction.command, "parameters", ())
+                options = " ".join(f"{p.display_name}:<{p.name}>" for p in parameters if p.required)
+                msg = f"Usage: `/{name} {options}`" if options else f"Usage: `/{name}`"
+            else:
+                msg = f"Usage: `{ctx.prefix}{name} {ctx.command.signature}`".replace("  ", " ")
         elif isinstance(error, commands.NotOwner):
             msg = "Only the bot owner can use this command."
         elif isinstance(error, commands.MissingAnyRole):
@@ -166,13 +200,22 @@ class Bot(commands.Bot):
         elif is_user_error:
             msg = "You can't use this command here."
         else:
-            logger.error("Unhandled error in !%s", name, exc_info=original)
+            prefix = "/" if interaction is not None else "!"
+            logger.error("Unhandled error in %s%s", prefix, name, exc_info=getattr(error, "original", error))
             msg = "Something went wrong while running that command."
 
+        mentions = discord.AllowedMentions.none()
         try:
-            await ctx.send(msg, allowed_mentions=discord.AllowedMentions.none())
+            if interaction is None:
+                await ctx.send(msg, allowed_mentions=mentions)
+            else:
+                send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+                await send(msg, ephemeral=True, allowed_mentions=mentions)
         except discord.HTTPException:
             pass
+        finally:
+            if interaction is not None:
+                await self.write_log(level, name, user_id)
 
 
 async def main() -> None:
