@@ -279,6 +279,8 @@ async def main():
         len(options) <= MAX_SELECT_OPTIONS
         and options[0].label == "Overview"
         and options[0].value == "overview"
+        and options[0].default is True
+        and sum(option.default for option in options) == 1
         and "Utils" in labels
         and "Tools" in labels
         and CUSTOM_COMMANDS_NAME in labels
@@ -463,33 +465,46 @@ async def main():
     allowed = FakeInteraction(user, {"values": [utils_value]})
     await view._scheduled_task(view.category_select, allowed)
     edited = allowed.response.edits[-1] if allowed.response.edits else {}
+    selected_defaults = [
+        option.label for option in view.category_select.options if option.default
+    ]
     check(
         "dropdown selection edits the same message to the category embed",
         edited.get("embed") is not None
         and edited["embed"].title == "Utils"
         and "**`?ping`**" in edited["embed"].description
-        and edited.get("view") is view,
-        edited,
+        and edited.get("view") is view
+        and selected_defaults == ["Utils"],
+        (edited, selected_defaults),
     )
 
     custom_inter = FakeInteraction(user, {"values": [custom_value]})
     await view._scheduled_task(view.category_select, custom_inter)
     custom_edited = custom_inter.response.edits[-1]["embed"] if custom_inter.response.edits else None
+    custom_defaults = [
+        option.label for option in view.category_select.options if option.default
+    ]
     check(
         "dropdown Custom Commands opens the pseudo-category embed",
         custom_edited is not None
         and custom_edited.title == CUSTOM_COMMANDS_NAME
-        and "`?selam`" in custom_edited.description,
-        custom_edited,
+        and "`?selam`" in custom_edited.description
+        and custom_defaults == [CUSTOM_COMMANDS_NAME],
+        (custom_edited, custom_defaults),
     )
 
     overview_inter = FakeInteraction(user, {"values": ["overview"]})
     await view._scheduled_task(view.category_select, overview_inter)
     overview_edited = overview_inter.response.edits[-1]["embed"] if overview_inter.response.edits else None
+    overview_defaults = [
+        option.label for option in view.category_select.options if option.default
+    ]
     check(
         "dropdown Overview returns to the overview embed",
-        overview_edited is not None and overview_edited.title == "Help",
-        overview_edited,
+        overview_edited is not None
+        and overview_edited.title == "Help"
+        and overview_defaults == ["Overview"],
+        (overview_edited, overview_defaults),
     )
 
     sent_message = out[0][2]

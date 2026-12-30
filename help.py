@@ -503,7 +503,9 @@ class HelpView(discord.ui.View):
 
         options = [
             discord.SelectOption(
-                label=OVERVIEW_OPTION_LABEL, value=OVERVIEW_OPTION_VALUE
+                label=OVERVIEW_OPTION_LABEL,
+                value=OVERVIEW_OPTION_VALUE,
+                default=True,
             )
         ]
         for index, category in enumerate(self._categories):
@@ -545,6 +547,14 @@ class HelpView(discord.ui.View):
             logger.exception("Failed to reject help menu interaction")
         return False
 
+    def _set_default_option(self, selected: str) -> None:
+        matched = False
+        for option in self.category_select.options:
+            option.default = option.value == selected
+            matched = matched or option.default
+        if not matched and self.category_select.options:
+            self.category_select.options[0].default = True
+
     async def _select_callback(self, interaction: discord.Interaction) -> None:
         values = self.category_select.values
         selected = values[0] if values else OVERVIEW_OPTION_VALUE
@@ -561,6 +571,7 @@ class HelpView(discord.ui.View):
             else:
                 embed = await self.help_command.build_category_embed(category)
 
+        self._set_default_option(selected)
         try:
             await interaction.response.edit_message(embed=embed, view=self)
         except discord.NotFound:
