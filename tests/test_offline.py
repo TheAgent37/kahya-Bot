@@ -455,15 +455,83 @@ async def main():
         (out, dm_a.send.await_count, dm_b.send.await_count, dm_bot.send.await_count, user.send.await_count),
     )
 
+    skipped_members = [dm_bot, FakeMember(8299, bot=True), user]
+    limit_members = [FakeMember(8100 + i) for i in range(50)]
+    limit_role = FakeRole(10**15 + 8303, "LimitRole", members=limit_members + skipped_members)
+    gA._roles[limit_role.id] = limit_role
+    await say(bot, f"!command add limitdm dmrole {limit_role.id} | hi", admin, a1)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!limitdm", user, a1)
+    check(
+        "dmrole delivers to 50 recipients even when the role includes bots and the invoker",
+        out == ["Delivered: 50, failed: 0"]
+        and all(member.send.await_count == 1 for member in limit_members)
+        and all(member.send.await_count == 0 for member in skipped_members),
+        out,
+    )
+
     big_members = [FakeMember(8200 + i) for i in range(51)]
     big_role = FakeRole(10**15 + 8302, "BigRole", members=big_members)
     gA._roles[big_role.id] = big_role
-    out, _ = await say(bot, f"!command add bigdm dmrole {big_role.id} | hi", admin, a1)
+    await say(bot, f"!command add bigdm dmrole {big_role.id} | hi", admin, a1)
     actions_mod._last_action_run.clear()
     out, _ = await say(bot, "!bigdm", user, a1)
     check(
-        "dmrole rejects roles over 50 members",
-        out and "too many" in out[0].lower() and all(m.send.await_count == 0 for m in big_members),
+        "dmrole rejects roles over 50 recipients",
+        out and "too many recipients (51)" in out[0]
+        and all(member.send.await_count == 0 for member in big_members),
+        out,
+    )
+
+    big_role.members.extend(skipped_members)
+    reset_command_cooldowns(bot)
+    out, _ = await say(bot, "!bigdm", user, a1)
+    check(
+        "dmrole rejects an oversized role again without starting the action cooldown",
+        out == ["That role has too many recipients (51); the limit is 50."]
+        and all(member.send.await_count == 0 for member in big_role.members),
+        out,
+    )
+
+    no_targets_role = FakeRole(10**15 + 8304, "NoRecipients", members=skipped_members)
+    gA._roles[no_targets_role.id] = no_targets_role
+    await say(bot, f"!command add nodm dmrole {no_targets_role.id} | hi", admin, a1)
+    actions_mod._last_action_run.clear()
+    out, _ = await say(bot, "!nodm", user, a1)
+    check(
+        "dmrole reports when the role has no eligible recipients",
+        out == ["No one to message in that role."]
+        and all(member.send.await_count == 0 for member in skipped_members),
+        out,
+    )
+
+    empty_role = FakeRole(10**15 + 8305, "EmptyRole", members=[])
+    gA._roles[empty_role.id] = empty_role
+    await say(bot, f"!command add emptydm dmrole {empty_role.id} | hi", admin, a1)
+    actions_mod._last_action_run.clear()
+    dm_counts = [member.send.await_count for member in role_dm.members]
+    out, _ = await say(bot, "!emptydm", user, a1)
+    check(
+        "dmrole reports an empty role without sending DMs",
+        out == ["No one to message in that role."]
+        and [member.send.await_count for member in role_dm.members] == dm_counts,
+        out,
+    )
+
+    reset_command_cooldowns(bot)
+    dm_a.send.reset_mock()
+    out, _ = await say(bot, "!announce", user, a1)
+    check(
+        "dmrole can send immediately after a run with an empty role",
+        out == ["Delivered: 2, failed: 1"] and dm_a.send.await_count == 1,
+        out,
+    )
+
+    reset_command_cooldowns(bot)
+    out, _ = await say(bot, "!announce", user, a1)
+    check(
+        "dmrole enforces the action cooldown after sending",
+        out and out[0].startswith("Try again in ") and dm_a.send.await_count == 1,
         out,
     )
 

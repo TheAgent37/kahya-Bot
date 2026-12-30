@@ -16,7 +16,7 @@ from discord.ext import commands
 NO_MENTIONS = discord.AllowedMentions.none()
 MAX_TEXT = 2000
 MAX_BULK_USERS = 25
-MAX_ROLE_DM_MEMBERS = 50
+MAX_ROLE_DM_RECIPIENTS = 50
 BULK_DM_DELAY = 1.0     # seconds between direct messages in bulk actions
 NAME_PATTERN = r"[a-z0-9_-]{1,32}"
 NAME_RE = re.compile(rf"^{NAME_PATTERN}$")
@@ -283,7 +283,7 @@ class DmUsersAction(Action):
 class DmRoleAction(Action):
     name = "dmrole"
     usage = "dmrole <@role | role name | role id> | <text>"
-    description = "DM every member with a role (max 50 members)."
+    description = "DM up to 50 recipients with a role, excluding bots and the invoker."
     allow_in_triggers = False
 
     async def parse(self, ctx, arg):
@@ -298,7 +298,6 @@ class DmRoleAction(Action):
         return f"{role.id}|{text}"
 
     async def run(self, message, payload):
-        self.check_cooldown(message)
         role_part, sep, text = payload.partition("|")
         role_part = role_part.strip()
         if not sep or not text or not role_part.isascii() or not role_part.isdigit():
@@ -309,17 +308,20 @@ class DmRoleAction(Action):
         role = guild.get_role(int(role_part))
         if role is None:
             raise ActionError("That role no longer exists.")
-        members = list(role.members)
-        if len(members) > MAX_ROLE_DM_MEMBERS:
-            raise ActionError(
-                f"That role has too many members ({len(members)}); "
-                f"the limit is {MAX_ROLE_DM_MEMBERS}."
-            )
         targets = [
             member
-            for member in members
+            for member in role.members
             if member.id != message.author.id and not getattr(member, "bot", False)
         ]
+        if len(targets) > MAX_ROLE_DM_RECIPIENTS:
+            raise ActionError(
+                f"That role has too many recipients ({len(targets)}); "
+                f"the limit is {MAX_ROLE_DM_RECIPIENTS}."
+            )
+        if not targets:
+            await _send(message, "No one to message in that role.")
+            return
+        self.check_cooldown(message)
         await _send_bulk_dm(message, targets, text)
 
 
