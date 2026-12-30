@@ -26,6 +26,28 @@ PREFIX = os.getenv("BOT_PREFIX", "").strip() or "!"
 DEFAULT_LOG_RETENTION_DAYS = 30
 
 
+@commands.command(name="sync", usage="[guild|clear]", ignore_extra=False)
+@commands.is_owner()
+async def sync_command(ctx: commands.Context, mode: str | None = None) -> None:
+    """Publish slash commands globally or publish/clear them in this server (owner only)."""
+    guild = None
+    if mode is not None:
+        mode = mode.lower()
+        if mode not in ("guild", "clear"):
+            raise commands.BadArgument()
+        if ctx.guild is None:
+            raise commands.NoPrivateMessage()
+        guild = ctx.guild
+
+    count = await ctx.bot.sync_application_commands(guild=guild, clear=mode == "clear")
+    if mode == "clear":
+        await ctx.send(f"Cleared this server's slash commands ({count} remaining).")
+    elif guild is not None:
+        await ctx.send(f"Synced {count} slash commands to this server.")
+    else:
+        await ctx.send(f"Synced {count} slash commands globally.")
+
+
 def _owner_ids() -> set[int]:
     raw = os.getenv("OWNER_IDS", "")
     return {int(x) for x in raw.replace(",", " ").split() if x.isdigit()}
@@ -82,6 +104,8 @@ class Bot(commands.Bot):
         self.start_time = datetime.now(timezone.utc)
         self.log_retention_days = _log_retention_days()
         self.tree.on_error = self.on_app_command_error
+        self._sync_lock = asyncio.Lock()
+        self.add_command(sync_command.copy())
 
     async def get_context(self, origin, /, *, cls=KahyaContext) -> commands.Context:
         ctx = await super().get_context(origin, cls=cls)
@@ -99,8 +123,43 @@ class Bot(commands.Bot):
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             logger.info("Loaded extension %s", ext)
+        await self._sync_on_start()
         if not self._purge_logs_loop.is_running():
             self._purge_logs_loop.start()
+
+    async def _sync_on_start(self) -> None:
+        dev_guild = os.getenv("DEV_GUILD_ID", "").strip()
+        guild = None
+        if dev_guild:
+            try:
+                guild_id = int(dev_guild)
+                if not 0 < guild_id < 2**64:
+                    raise ValueError
+            except ValueError:
+                logger.warning("Invalid DEV_GUILD_ID; skipped startup slash command sync")
+                return
+            guild = discord.Object(id=guild_id)
+        elif os.getenv("SYNC_ON_START", "false").strip().lower() != "true":
+            return
+
+        try:
+            await self.sync_application_commands(guild=guild)
+        except (discord.HTTPException, app_commands.AppCommandError):
+            logger.exception("Could not sync slash commands on startup")
+
+    async def sync_application_commands(
+        self, *, guild: discord.abc.Snowflake | None = None, clear: bool = False,
+    ) -> int:
+        async with self._sync_lock:
+            if guild is not None:
+                if clear:
+                    self.tree.clear_commands(guild=guild)
+                else:
+                    self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+        destination = f"to guild {guild.id}" if guild is not None else "globally"
+        logger.info("Synced %d slash commands %s", len(synced), destination)
+        return len(synced)
 
     async def close(self) -> None:
         if self._purge_logs_loop.is_running():

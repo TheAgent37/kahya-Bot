@@ -1,5 +1,6 @@
 """Offline coverage of Discord slash interactions with mocked network and database."""
 import asyncio
+import os
 import pathlib
 import sys
 import unittest
@@ -279,6 +280,76 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         button.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         self.assertEqual(button.followup.send.await_args.args[0], "Slow down a little.")
         self.bot.db.fetchrow.assert_awaited_once()
+
+    async def invoke_prefix(self, content, user_id, *, in_guild=True):
+        channel = self.channel if in_guild else NS()
+        guild = self.guild if in_guild else None
+        message = NS(
+            content=content, author=NS(id=user_id, bot=False), guild=guild, channel=channel,
+            _state=self.bot._connection, attachments=[], mentions=[],
+        )
+        ctx = await self.bot.get_context(message)
+        with patch.object(commands.Context, "send", new=AsyncMock()) as send:
+            await self.bot.invoke(ctx)
+            await asyncio.sleep(0)
+        return send
+
+    async def test_only_owner_can_sync_and_guild_modes_require_a_server(self):
+        self.assertIsNotNone(self.bot.get_command("sync"))
+        self.assertIsNone(self.bot.tree.get_command("sync"))
+        with patch.object(self.bot.tree, "sync", new=AsyncMock(return_value=[])) as sync:
+            for user_id in (ADMIN, USER):
+                send = await self.invoke_prefix("!sync", user_id)
+                self.assertIn("Only the bot owner", send.await_args.args[0])
+            for mode in ("guild", "clear"):
+                send = await self.invoke_prefix(f"!sync {mode}", OWNER, in_guild=False)
+                self.assertIn("only be used in a server", send.await_args.args[0])
+            sync.assert_not_awaited()
+            send = await self.invoke_prefix("!sync", OWNER, in_guild=False)
+            self.assertIn("globally", send.await_args.args[0])
+            self.assertIsNone(sync.await_args.kwargs.get("guild"))
+
+    async def test_sync_guild_and_clear_publish_only_the_current_guild(self):
+        self.assertIsNotNone(self.bot.get_command("sync"))
+        global_names = {cmd.name for cmd in self.bot.tree.get_commands()}
+
+        async def capture_names(*, guild):
+            self.assertEqual(guild.id, GUILD)
+            return self.bot.tree.get_commands(guild=guild)
+
+        with patch.object(self.bot.tree, "sync", new=AsyncMock(side_effect=capture_names)) as sync:
+            await self.invoke_prefix("!sync guild", OWNER)
+            self.assertEqual({cmd.name for cmd in self.bot.tree.get_commands(guild=self.guild)}, global_names)
+            await self.invoke_prefix("!sync clear", OWNER)
+            self.assertEqual(self.bot.tree.get_commands(guild=self.guild), [])
+            self.assertEqual({cmd.name for cmd in self.bot.tree.get_commands()}, global_names)
+            self.assertEqual(sync.await_count, 2)
+
+    async def test_startup_sync_opt_in_and_extension_load_smoke(self):
+        scenarios = (
+            ("", "false", False, None),
+            ("", "true", True, None),
+            (str(GUILD), "true", True, GUILD),
+            ("invalid", "true", False, None),
+        )
+        for dev_guild, sync_on_start, should_sync, guild_id in scenarios:
+            with self.subTest(dev_guild=dev_guild, sync_on_start=sync_on_start):
+                async with botmod.Bot() as bot:
+                    async def capture_names(*, guild=None):
+                        self.assertEqual(getattr(guild, "id", None), guild_id)
+                        commands = bot.tree.get_commands(guild=guild)
+                        self.assertEqual(
+                            {cmd.name for cmd in commands},
+                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run"},
+                        )
+                        return commands
+
+                    with patch.dict(os.environ, DEV_GUILD_ID=dev_guild, SYNC_ON_START=sync_on_start), \
+                         patch.object(botmod, "create_database", new=AsyncMock(return_value=self.bot.db)), \
+                         patch.object(bot.tree, "sync", new=AsyncMock(side_effect=capture_names)) as sync:
+                        await bot.setup_hook()
+                        self.assertEqual(set(bot.extensions), set(botmod.EXTENSIONS))
+                        self.assertEqual(sync.await_count, int(should_sync))
 
 
 if __name__ == "__main__":
