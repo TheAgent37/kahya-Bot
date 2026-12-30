@@ -127,7 +127,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | Command | Access | Description |
 |---|---|---|
 | `!ping` | everyone | Show websocket latency. |
-| `!help` | everyone | Show an embed-based command overview with a category menu (respects permissions and scope). |
+| `!help` | everyone | Show an embed-based command overview with a category menu; falls back to plain text when Embed Links is unavailable (respects permissions and scope). |
 | `!botinfo` | everyone | Uptime, memory, latency, server count, Python and discord.py versions. |
 | `!clear <amount>` | admin, server-only | Delete the last 1–100 messages. Bot needs Manage Messages and Read Message History. |
 | `!admin add <user>` | owner only | Grant a user bot admin access (mention or ID; bots rejected). |

@@ -19,6 +19,7 @@ EMBED_FIELD_NAME_LIMIT = 256
 EMBED_FIELD_VALUE_LIMIT = 1024
 EMBED_MAX_FIELDS = 25
 EMBED_TOTAL_LIMIT = 6000
+TEXT_MESSAGE_LIMIT = 2000
 
 HELP_VIEW_TIMEOUT = 120.0
 MAX_SELECT_OPTIONS = 25
@@ -50,6 +51,7 @@ MORE_COMMANDS_FORMAT = "... and {count} more {label}."
 MORE_CATEGORIES_FIELD = "More"
 MORE_CATEGORIES_NOTE = "{count} more categories are not shown; use the menu."
 CATEGORY_NOT_FOUND = "Category `{name}` is no longer available."
+EMBED_FALLBACK_NOTE = 'The bot needs the "Embed Links" permission for the full help.'
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,24 @@ def _build_description(
         return _clip(text, limit)
 
 
+def _embed_to_text(embed: discord.Embed) -> str:
+    parts: list[str] = []
+    if embed.title:
+        parts.append(embed.title)
+    if embed.description:
+        parts.append(embed.description)
+    for field in embed.fields:
+        parts.append(f"{field.name}: {field.value}")
+    if embed.footer and embed.footer.text:
+        parts.append(embed.footer.text)
+    note = EMBED_FALLBACK_NOTE
+    budget = max(TEXT_MESSAGE_LIMIT - len(note) - 2, 0)
+    body = _clip("\n\n".join(parts), budget)
+    if body:
+        return _clip(f"{body}\n\n{note}", TEXT_MESSAGE_LIMIT)
+    return note
+
+
 def _command_summary(command: commands.Command) -> str:
     if command.extras.get("dynamic"):
         return ""
@@ -186,11 +206,41 @@ class KahyaHelp(commands.HelpCommand):
         embed.set_footer(text=self._footer_text())
         return embed
 
+    def _can_send_embeds(self, channel) -> bool:
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return True
+        me = getattr(guild, "me", None)
+        if me is None or not hasattr(channel, "permissions_for"):
+            return True
+        try:
+            permissions = channel.permissions_for(me)
+        except (AttributeError, TypeError):
+            return True
+        return bool(getattr(permissions, "embed_links", True))
+
     async def _send_embed(self, embed: discord.Embed, *, view: discord.ui.View | None = None):
-        kwargs = {"embed": embed, "allowed_mentions": discord.AllowedMentions.none()}
-        if view is not None:
-            kwargs["view"] = view
-        return await self.get_destination().send(**kwargs)
+        channel = self.get_destination()
+        if self._can_send_embeds(channel):
+            kwargs = {"embed": embed, "allowed_mentions": discord.AllowedMentions.none()}
+            if view is not None:
+                kwargs["view"] = view
+            try:
+                message = await channel.send(**kwargs)
+                return message, view
+            except discord.Forbidden:
+                pass
+        guild = getattr(channel, "guild", None)
+        logger.warning(
+            "Falling back to plain-text help in guild %s channel %s (embed links unavailable)",
+            getattr(guild, "id", None),
+            getattr(channel, "id", None),
+        )
+        message = await channel.send(
+            content=_embed_to_text(embed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return message, None
 
     async def _overview_payload(
         self, mapping: dict[commands.Cog | None, list[commands.Command]]
@@ -392,8 +442,8 @@ class KahyaHelp(commands.HelpCommand):
     ) -> None:
         embed, categories = await self._overview_payload(mapping)
         view = HelpView(self, categories)
-        message = await self._send_embed(embed, view=view)
-        if message is not None:
+        message, sent_view = await self._send_embed(embed, view=view)
+        if sent_view is not None and message is not None:
             view.message = message
 
     async def send_cog_help(self, cog: commands.Cog) -> None:

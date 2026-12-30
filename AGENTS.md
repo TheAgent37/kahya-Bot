@@ -37,7 +37,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 - Initializes with Discord intents (`message_content` and `members` enabled; `members` is needed for `dmrole`)
 - Manages the database backend selected by `DB_TYPE` (PostgreSQL, MySQL, or SQLite)
 - Sets up extensions/cogs on start
-- Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; uncategorised commands are grouped under "Custom Commands"
+- Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; uncategorised commands are grouped under "Custom Commands". If the bot lacks Embed Links, help falls back to clipped plain text.
 - Handles logging for commands and errors
 - Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
 - Implements graceful shutdown

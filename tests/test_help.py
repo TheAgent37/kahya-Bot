@@ -10,13 +10,14 @@ import pathlib
 import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 
+import help as help_module  # noqa: E402
 from help import (  # noqa: E402
     CUSTOM_COMMANDS_NAME,
     EMBED_COLOUR,
@@ -69,16 +70,26 @@ class FakeSentMessage:
 
 
 class FakeChannel(discord.abc.GuildChannel):
-    def __init__(self, id, guild):
+    def __init__(self, id, guild, *, embed_links=True, forbidden_on_embed=False):
         self.id, self.guild = id, guild
         self.parent_id = None
         self.category_id = None
         self.sent = []
+        self.embed_links = embed_links
+        self.forbidden_on_embed = forbidden_on_embed
 
     def permissions_for(self, member):
-        return NS(manage_messages=True, read_message_history=True)
+        return NS(
+            manage_messages=True,
+            read_message_history=True,
+            embed_links=self.embed_links,
+        )
 
     async def send(self, content=None, **kwargs):
+        if self.forbidden_on_embed and kwargs.get("embed") is not None:
+            raise discord.Forbidden(
+                NS(status=403, reason="Forbidden"), "Missing Permissions"
+            )
         message = FakeSentMessage(content, kwargs)
         self.sent.append((content, kwargs, message))
         return message
@@ -374,6 +385,58 @@ async def main():
         and "No command called" in missing_embed.description
         and "nonexistent" in missing_embed.description,
         (missing_embed.colour, missing_embed.description),
+    )
+
+    normal_cmd = await invoke(bot, channel, user, "?help ping")
+    check(
+        "normal channel still sends embed help without fallback",
+        len(normal_cmd) == 1
+        and normal_cmd[0][0] is None
+        and normal_cmd[0][1].get("embed") is not None
+        and "view" not in normal_cmd[0][1],
+        normal_cmd,
+    )
+
+    no_embed_channel = FakeChannel(11, guild, embed_links=False)
+    with patch.object(help_module.logger, "warning") as warning:
+        plain_out = await invoke(bot, no_embed_channel, user, "?help")
+    plain_content = plain_out[0][0] if plain_out else ""
+    plain_kwargs = plain_out[0][1] if plain_out else {}
+    check(
+        "missing Embed Links falls back to plain text and drops the view",
+        len(plain_out) == 1
+        and isinstance(plain_content, str)
+        and len(plain_content) <= 2000
+        and "Help" in plain_content
+        and "Utils" in plain_content
+        and "`ping`" in plain_content
+        and "Embed Links" in plain_content
+        and "embed" not in plain_kwargs
+        and "view" not in plain_kwargs
+        and warning.call_count == 1
+        and 11 in warning.call_args.args
+        and 1 in warning.call_args.args,
+        (plain_content, plain_kwargs, warning.call_args_list),
+    )
+
+    forbidden_channel = FakeChannel(12, guild, forbidden_on_embed=True)
+    with patch.object(help_module.logger, "warning") as warning:
+        forbidden_out = await invoke(bot, forbidden_channel, user, "?help ping")
+    forbidden_content = forbidden_out[0][0] if forbidden_out else ""
+    forbidden_kwargs = forbidden_out[0][1] if forbidden_out else {}
+    check(
+        "Forbidden embed send falls back to plain text",
+        len(forbidden_out) == 1
+        and "?ping" in forbidden_content
+        and "Show websocket latency." in forbidden_content
+        and "Usage: `?ping`" in forbidden_content
+        and "Embed Links" in forbidden_content
+        and len(forbidden_content) <= 2000
+        and "embed" not in forbidden_kwargs
+        and "view" not in forbidden_kwargs
+        and warning.call_count == 1
+        and 12 in warning.call_args.args,
+        (forbidden_content, forbidden_kwargs, warning.call_args_list),
     )
 
     utils_value = next(
