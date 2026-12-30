@@ -1,5 +1,5 @@
 # Overlay for an existing MySQL/MariaDB container on an external Docker network.
-# Usage: docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
+# Usage: docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
 services:
   bot:
     networks:
