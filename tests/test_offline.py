@@ -219,7 +219,13 @@ async def main():
     check("!ping replies with latency", out and "42 ms" in out[0], out)
     check("members intent enabled for dmrole", bot.intents.members is True, bot.intents)
     out, _ = await say(bot, "!help", user, a1)
-    check("!help lists available commands", out and "ping" in str(out[0]).lower(), out)
+    help_embed = out[0] if out else None
+    check(
+        "!help lists available commands",
+        isinstance(help_embed, discord.Embed)
+        and any("ping" in f.value for f in help_embed.fields),
+        help_embed,
+    )
     check("on_command logged INFO row", logs and logs[0] == ("INFO", "ping", USER), logs)
 
     # -- log retention task

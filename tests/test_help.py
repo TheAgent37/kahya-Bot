@@ -1,0 +1,505 @@
+"""Offline tests for the embed-based help command and category dropdown.
+
+Run from the project folder:
+    python tests/test_help.py
+
+Uses real discord.py with fake Discord objects. It never contacts Discord.
+"""
+import asyncio
+import pathlib
+import sys
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+import discord  # noqa: E402
+from discord.ext import commands  # noqa: E402
+
+from help import (  # noqa: E402
+    CUSTOM_COMMANDS_NAME,
+    EMBED_COLOUR,
+    EMBED_FIELD_VALUE_LIMIT,
+    EMBED_MAX_FIELDS,
+    EMBED_TOTAL_LIMIT,
+    HelpView,
+    KahyaHelp,
+    MAX_SELECT_OPTIONS,
+)
+
+OWNER, USER, OTHER = 101, 102, 103
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"   <-- {detail}"))
+
+
+RESULTS = []
+
+
+class FakeGuild:
+    def __init__(self, id=1, name="Test Guild"):
+        self.id, self.name = id, name
+        self.me = NS(id=999, display_name="Kahya", top_role=NS())
+
+
+class FakeMember:
+    def __init__(self, id, bot=False):
+        self.id, self.bot = id, bot
+        self.display_name = f"user{id}"
+        self.roles = []
+        self.mention = f"<@{id}>"
+
+    def __str__(self):
+        return self.display_name
+
+
+class FakeSentMessage:
+    def __init__(self, content, kwargs):
+        self.content = content
+        self.kwargs = kwargs
+        self.edits = []
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+        return self
+
+
+class FakeChannel(discord.abc.GuildChannel):
+    def __init__(self, id, guild):
+        self.id, self.guild = id, guild
+        self.parent_id = None
+        self.category_id = None
+        self.sent = []
+
+    def permissions_for(self, member):
+        return NS(manage_messages=True, read_message_history=True)
+
+    async def send(self, content=None, **kwargs):
+        message = FakeSentMessage(content, kwargs)
+        self.sent.append((content, kwargs, message))
+        return message
+
+
+class FakeMessage:
+    _n = 0
+
+    def __init__(self, content, author, channel):
+        FakeMessage._n += 1
+        self.id = FakeMessage._n
+        self.content, self.author, self.channel = content, author, channel
+        self.guild = channel.guild
+        self._state = MagicMock()
+        self.mentions = []
+        self.attachments = []
+        self.edited_at = None
+        self.created_at = datetime.now(timezone.utc)
+
+
+class FakeResponse:
+    def __init__(self):
+        self.sent = []
+        self.edits = []
+
+    async def send_message(self, content=None, **kwargs):
+        self.sent.append((content, kwargs))
+        return NS()
+
+    async def edit_message(self, **kwargs):
+        self.edits.append(kwargs)
+        return NS()
+
+
+class FakeInteraction:
+    _n = 0
+
+    def __init__(self, user, data=None):
+        FakeInteraction._n += 1
+        self.id = 9000 + FakeInteraction._n
+        self.user = user
+        self.data = data or {}
+        self.response = FakeResponse()
+
+
+class Utils(commands.Cog, description="Built-in utility commands."):
+    @commands.command(aliases=["p"])
+    async def ping(self, ctx):
+        """Show websocket latency."""
+
+    @commands.command()
+    async def botinfo(self, ctx):
+        """Show uptime and memory usage."""
+
+
+class Tools(commands.Cog, description="Manage tools."):
+    @commands.group(name="tool", invoke_without_command=True)
+    async def tool(self, ctx):
+        """Manage tools."""
+
+    @tool.command(name="add")
+    async def add(self, ctx, name: str):
+        """Add a tool."""
+
+    @tool.command(name="remove")
+    async def remove(self, ctx, name: str):
+        """Remove a tool."""
+
+
+class Secrets(commands.Cog, description="Admin-only commands."):
+    @commands.group(name="secret", invoke_without_command=True)
+    @commands.check(lambda ctx: ctx.author.id == OWNER)
+    async def secret(self, ctx):
+        """Manage secrets."""
+
+    @secret.command(name="do")
+    @commands.check(lambda ctx: ctx.author.id == OWNER)
+    async def do(self, ctx):
+        """Do secret work."""
+
+
+async def _noop(ctx):
+    pass
+
+
+def make_command(name, *, help_text="", aliases=(), checks=(), dynamic=True):
+    return commands.Command(
+        _noop,
+        name=name,
+        help=help_text,
+        aliases=list(aliases),
+        checks=list(checks),
+        extras={"dynamic": True} if dynamic else {},
+    )
+
+
+async def make_bot():
+    bot = commands.Bot(
+        command_prefix="?",
+        help_command=KahyaHelp(),
+        intents=discord.Intents.none(),
+    )
+    await bot._async_setup_hook()
+    bot._connection.user = NS(id=999, name="Kahya", display_name="Kahya", mention="<@999>")
+    await bot.add_cog(Utils())
+    await bot.add_cog(Tools())
+    await bot.add_cog(Secrets())
+    bot.add_command(make_command("selam", help_text="Custom command."))
+    bot.add_command(
+        make_command(
+            "admin_only_dynamic",
+            help_text="Custom command.",
+            checks=[lambda ctx: ctx.author.id == OWNER],
+        )
+    )
+    return bot
+
+
+async def invoke(bot, channel, author, content="?help"):
+    start = len(channel.sent)
+    ctx = await bot.get_context(FakeMessage(content, author, channel))
+    await bot.invoke(ctx)
+    await asyncio.sleep(0)
+    return channel.sent[start:]
+
+
+def field_map(embed):
+    return {field.name: field.value for field in embed.fields}
+
+
+async def main():
+    bot = await make_bot()
+    guild = FakeGuild()
+    channel = FakeChannel(10, guild)
+    owner, user, other = FakeMember(OWNER), FakeMember(USER), FakeMember(OTHER)
+
+    check("Bot uses KahyaHelp", isinstance(bot.help_command, KahyaHelp), type(bot.help_command))
+
+    out = await invoke(bot, channel, user, "?help")
+    check("!help sends one embed with a view", len(out) == 1 and "embed" in out[0][1] and "view" in out[0][1], out)
+    embed = out[0][1]["embed"]
+    view = out[0][1]["view"]
+    fields = field_map(embed)
+
+    check("overview uses the consistent embed colour", embed.colour == EMBED_COLOUR, embed.colour)
+    check(
+        "overview footer uses clean prefix and has help hint",
+        embed.footer.text == "Use ?help <command> or ?help <category> for details.",
+        embed.footer.text,
+    )
+    check(
+        "overview groups cogs and custom commands, hides forbidden commands",
+        "Utils" in fields
+        and "Tools" in fields
+        and CUSTOM_COMMANDS_NAME in fields
+        and "Secrets" not in fields
+        and "No Category" not in fields
+        and "`ping`" in fields["Utils"]
+        and "`ping`" not in fields["Custom Commands"]
+        and "`selam`" in fields[CUSTOM_COMMANDS_NAME]
+        and "admin_only_dynamic" not in fields[CUSTOM_COMMANDS_NAME]
+        and "`help`" not in " ".join(fields.values()),
+        fields,
+    )
+    check(
+        "overview view is a HelpView with 120s timeout and a select",
+        isinstance(view, HelpView)
+        and view.timeout == 120.0
+        and len(view.children) == 1
+        and isinstance(view.children[0], discord.ui.Select),
+        (view, getattr(view, "timeout", None)),
+    )
+    options = view.category_select.options
+    labels = [option.label for option in options]
+    check(
+        "select lists Overview and visible categories including Custom Commands",
+        len(options) <= MAX_SELECT_OPTIONS
+        and options[0].label == "Overview"
+        and options[0].value == "overview"
+        and "Utils" in labels
+        and "Tools" in labels
+        and CUSTOM_COMMANDS_NAME in labels
+        and "Secrets" not in labels,
+        labels,
+    )
+    check(
+        "help sends disable mentions",
+        isinstance(out[0][1].get("allowed_mentions"), discord.AllowedMentions),
+        out[0][1].get("allowed_mentions"),
+    )
+
+    out_owner = await invoke(bot, channel, owner, "?help")
+    owner_fields = field_map(out_owner[0][1]["embed"])
+    check(
+        "owner sees admin cog and admin-only dynamic command",
+        "Secrets" in owner_fields
+        and "`admin_only_dynamic`" in owner_fields[CUSTOM_COMMANDS_NAME],
+        owner_fields,
+    )
+
+    bot.add_command(make_command("late", help_text="Custom command."))
+    out_late = await invoke(bot, channel, user, "?help")
+    late_fields = field_map(out_late[0][1]["embed"])
+    check(
+        "commands added after startup appear at call time",
+        "`late`" in late_fields[CUSTOM_COMMANDS_NAME],
+        late_fields.get(CUSTOM_COMMANDS_NAME),
+    )
+
+    out_cog = await invoke(bot, channel, user, "?help Utils")
+    cog_embed = out_cog[0][1]["embed"]
+    check(
+        "cog help uses description and lists signatures with short docs",
+        cog_embed.title == "Utils"
+        and "Built-in utility commands." in cog_embed.description
+        and "**`?ping`**" in cog_embed.description
+        and "Show websocket latency." in cog_embed.description
+        and "**`?botinfo`**" in cog_embed.description,
+        cog_embed.description,
+    )
+
+    out_group = await invoke(bot, channel, user, "?help tool")
+    group_embed = out_group[0][1]["embed"]
+    group_fields = field_map(group_embed)
+    check(
+        "group help shows help text and each subcommand",
+        group_embed.title == "?tool"
+        and "Manage tools." in group_embed.description
+        and "**`?tool add <name>`**" in group_embed.description
+        and "Add a tool." in group_embed.description
+        and "**`?tool remove <name>`**" in group_embed.description
+        and "Remove a tool." in group_embed.description
+        and group_fields.get("Usage") == "`?tool`",
+        (group_embed.description, group_fields),
+    )
+
+    out_cmd = await invoke(bot, channel, user, "?help ping")
+    cmd_embed = out_cmd[0][1]["embed"]
+    cmd_fields = field_map(cmd_embed)
+    check(
+        "command help shows description, usage and aliases",
+        cmd_embed.title == "?ping"
+        and cmd_embed.description == "Show websocket latency."
+        and cmd_fields.get("Usage") == "`?ping`"
+        and cmd_fields.get("Aliases") == "`?p`",
+        (cmd_embed.title, cmd_embed.description, cmd_fields),
+    )
+
+    out_custom = await invoke(bot, channel, user, "?help Custom Commands")
+    custom_embed = out_custom[0][1]["embed"]
+    check(
+        "custom command category can be opened by name and avoids repeated fallback text",
+        custom_embed.title == CUSTOM_COMMANDS_NAME
+        and "Custom commands created at runtime." in custom_embed.description
+        and "`?selam`" in custom_embed.description
+        and "`?late`" in custom_embed.description
+        and "admin_only_dynamic" not in custom_embed.description
+        and "Custom command." not in custom_embed.description,
+        custom_embed.description,
+    )
+
+    out_missing = await invoke(bot, channel, user, "?help nonexistent")
+    missing_embed = out_missing[0][1]["embed"]
+    check(
+        "unknown help topic sends a red error embed",
+        missing_embed.colour == discord.Colour.red()
+        and "No command called" in missing_embed.description
+        and "nonexistent" in missing_embed.description,
+        (missing_embed.colour, missing_embed.description),
+    )
+
+    utils_value = next(
+        option.value for option in view.category_select.options if option.label == "Utils"
+    )
+    custom_value = next(
+        option.value
+        for option in view.category_select.options
+        if option.label == CUSTOM_COMMANDS_NAME
+    )
+
+    denied = FakeInteraction(other, {"values": [utils_value]})
+    await view._scheduled_task(view.category_select, denied)
+    denied_notice = denied.response.sent[0] if denied.response.sent else None
+    check(
+        "dropdown rejects other users ephemerally",
+        denied_notice is not None
+        and "isn't for you" in denied_notice[0]
+        and denied_notice[1].get("ephemeral") is True
+        and denied.response.edits == [],
+        denied.response.sent,
+    )
+
+    allowed = FakeInteraction(user, {"values": [utils_value]})
+    await view._scheduled_task(view.category_select, allowed)
+    edited = allowed.response.edits[-1] if allowed.response.edits else {}
+    check(
+        "dropdown selection edits the same message to the category embed",
+        edited.get("embed") is not None
+        and edited["embed"].title == "Utils"
+        and "**`?ping`**" in edited["embed"].description
+        and edited.get("view") is view,
+        edited,
+    )
+
+    custom_inter = FakeInteraction(user, {"values": [custom_value]})
+    await view._scheduled_task(view.category_select, custom_inter)
+    custom_edited = custom_inter.response.edits[-1]["embed"] if custom_inter.response.edits else None
+    check(
+        "dropdown Custom Commands opens the pseudo-category embed",
+        custom_edited is not None
+        and custom_edited.title == CUSTOM_COMMANDS_NAME
+        and "`?selam`" in custom_edited.description,
+        custom_edited,
+    )
+
+    overview_inter = FakeInteraction(user, {"values": ["overview"]})
+    await view._scheduled_task(view.category_select, overview_inter)
+    overview_edited = overview_inter.response.edits[-1]["embed"] if overview_inter.response.edits else None
+    check(
+        "dropdown Overview returns to the overview embed",
+        overview_edited is not None and overview_edited.title == "Help",
+        overview_edited,
+    )
+
+    sent_message = out[0][2]
+    await view.on_timeout()
+    check(
+        "view timeout disables the select and edits the message",
+        view.category_select.disabled is True
+        and view.category_select.placeholder == "Help menu expired."
+        and sent_message.edits
+        and sent_message.edits[-1].get("view") is view,
+        (view.category_select.disabled, view.category_select.placeholder, sent_message.edits),
+    )
+
+    # Many commands and many categories stay within Discord embed/select limits.
+    for index in range(220):
+        bot.add_command(
+            make_command(f"bulk_command_{index:03d}", help_text="Custom command.")
+        )
+    out_bulk = await invoke(bot, channel, user, "?help")
+    bulk_embed = out_bulk[0][1]["embed"]
+    bulk_fields = field_map(bulk_embed)
+    bulk_view = out_bulk[0][1]["view"]
+    check(
+        "large custom command list is truncated inside embed limits",
+        len(bulk_embed.fields) <= EMBED_MAX_FIELDS
+        and len(bulk_embed) <= EMBED_TOTAL_LIMIT
+        and len(bulk_fields[CUSTOM_COMMANDS_NAME]) <= EMBED_FIELD_VALUE_LIMIT
+        and "... and" in bulk_fields[CUSTOM_COMMANDS_NAME],
+        (len(bulk_embed.fields), len(bulk_embed), len(bulk_fields[CUSTOM_COMMANDS_NAME])),
+    )
+    out_bulk_custom = await invoke(bot, channel, user, "?help Custom Commands")
+    bulk_custom = out_bulk_custom[0][1]["embed"]
+    check(
+        "large category page is truncated inside description limits",
+        len(bulk_custom.description) <= 4096
+        and len(bulk_custom) <= EMBED_TOTAL_LIMIT
+        and "... and" in bulk_custom.description,
+        (len(bulk_custom.description), len(bulk_custom)),
+    )
+
+    class FakeCog:
+        def __init__(self, name):
+            self.qualified_name = name
+
+    fake_mapping = {}
+    for index in range(30):
+        fake_mapping[FakeCog(f"Category{index:02d}")] = [
+            make_command(f"cat_cmd_{index:02d}", help_text="Category command.")
+        ]
+    helper = bot.help_command.copy()
+    helper.context = await bot.get_context(FakeMessage("?help", user, channel))
+    many_embed, many_categories = await helper._overview_payload(fake_mapping)
+    many_view = HelpView(helper, many_categories)
+    check(
+        "overview and select cap categories at embed/select limits",
+        len(many_embed.fields) == EMBED_MAX_FIELDS
+        and len(many_embed) <= EMBED_TOTAL_LIMIT
+        and len(many_categories) == 31
+        and len(many_view.category_select.options) == MAX_SELECT_OPTIONS
+        and many_view.category_select.options[0].label == "Overview"
+        and any(
+            option.label == CUSTOM_COMMANDS_NAME
+            for option in many_view.category_select.options
+        ),
+        (
+            len(many_embed.fields),
+            len(many_embed),
+            len(many_categories),
+            len(many_view.category_select.options),
+        ),
+    )
+    many_view.stop()
+
+    huge_help = "Very long description. " * 220
+    huge_aliases = [f"alias_{index:03d}_" + "x" * 24 for index in range(120)]
+    bot.add_command(
+        make_command(
+            "huge",
+            help_text=huge_help,
+            aliases=huge_aliases,
+            dynamic=False,
+        )
+    )
+    out_huge = await invoke(bot, channel, user, "?help huge")
+    huge_embed = out_huge[0][1]["embed"]
+    huge_fields = field_map(huge_embed)
+    check(
+        "command help with huge aliases stays inside total embed limit",
+        len(huge_embed) <= EMBED_TOTAL_LIMIT
+        and len(huge_embed.description) <= 4096
+        and len(huge_fields.get("Aliases", "")) <= EMBED_FIELD_VALUE_LIMIT
+        and "Aliases" in huge_fields,
+        (len(huge_embed), len(huge_embed.description), len(huge_fields.get("Aliases", ""))),
+    )
+
+    fails = [name for name, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
+    if fails:
+        print("FAILED:", *fails, sep="\n  ")
+        sys.exit(1)
+
+
+asyncio.run(main())
