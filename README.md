@@ -272,6 +272,14 @@ docker compose up -d --build
 
 The `kahya-data` volume is mounted at `/data`, where the SQLite database lives at `/data/kahya.db`, so it survives container rebuilds and recreation. The image runs as the non-root `botuser`. Note that `docker compose down -v` deletes the `kahya-data` volume and therefore the database.
 
+The compose file uses `ghcr.io/theagent37/kahya-bot:latest` by default. To run another published tag, set `IMAGE_TAG` in the environment (for example in the Portainer stack variables):
+
+```env
+IMAGE_TAG=sha-<short-sha>
+```
+
+To publish an image for a specific commit, branch, or tag without creating a new branch, run the **Build and push image** workflow manually from `main` and fill in `ref` (commit SHA, branch, or tag) and optionally `image_tag`. If `image_tag` is left empty, a commit SHA is published as `sha-<short-sha>` and a branch as its name with `/` replaced by `-`. Pushes to `main` still publish `latest`, and `deploy/**` branches publish their branch name with `/` replaced by `-`.
+
 For PostgreSQL or MySQL, keep the existing database container on an external Docker network and add the matching overlay so the bot joins it:
 
 ```env

@@ -1,6 +1,6 @@
 services:
   bot:
-    image: ghcr.io/theagent37/kahya-bot:latest
+    image: ghcr.io/theagent37/kahya-bot:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
     # Optional: .env is loaded if present, but not required (e.g. Portainer).
