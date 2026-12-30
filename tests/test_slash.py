@@ -47,6 +47,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         self.bot = botmod.Bot()
         await self.bot._async_setup_hook()
         self.addAsyncCleanup(self.bot.close)
+        self.bot.command_prefix = "!"
         self.bot.owner_ids = {OWNER}
         self.bot.db = NS(
             execute=AsyncMock(return_value=1), fetch=AsyncMock(return_value=[]),
@@ -64,6 +65,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
             state=state,
         )
         state._add_guild(self.guild)
+        self.guild._add_member(discord.Member._from_client_user(user=state.user, guild=self.guild, state=state))
         self.channel = self.guild.get_channel(CHANNEL)
         for extension in botmod.EXTENSIONS:
             await self.bot.load_extension(extension)
@@ -139,7 +141,10 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("server_only", ctx.command.signature)
 
     async def test_clear_deletes_only_the_requested_amount_and_replies_privately(self):
-        self.assertIsNotNone(self.bot.tree.get_command("clear"))
+        clear = self.bot.tree.get_command("clear")
+        self.assertIsNotNone(clear)
+        amount, = clear.parameters
+        self.assertEqual((amount.min_value, amount.max_value), (1, 100))
         interaction = self.make_interaction(
             "clear", [{"name": "amount", "type": 4, "value": 5}], user_id=ADMIN,
         )
@@ -281,18 +286,45 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(button.followup.send.await_args.args[0], "Slow down a little.")
         self.bot.db.fetchrow.assert_awaited_once()
 
-    async def invoke_prefix(self, content, user_id, *, in_guild=True):
+    async def prefix_context(self, content, user_id, *, in_guild=True):
         channel = self.channel if in_guild else NS()
         guild = self.guild if in_guild else None
         message = NS(
             content=content, author=NS(id=user_id, bot=False), guild=guild, channel=channel,
             _state=self.bot._connection, attachments=[], mentions=[],
         )
-        ctx = await self.bot.get_context(message)
+        return await self.bot.get_context(message)
+
+    async def invoke_prefix(self, content, user_id, *, in_guild=True):
+        ctx = await self.prefix_context(content, user_id, in_guild=in_guild)
         with patch.object(commands.Context, "send", new=AsyncMock()) as send:
             await self.bot.invoke(ctx)
             await asyncio.sleep(0)
         return send
+
+    async def test_prefix_help_keeps_hybrid_categories_dropdown_and_signatures(self):
+        ctx = await self.prefix_context("!help", OWNER)
+        perms = discord.Permissions(embed_links=True, manage_messages=True, read_message_history=True)
+        with patch.object(discord.TextChannel, "permissions_for", return_value=perms), \
+             patch.object(discord.TextChannel, "send", new=AsyncMock()) as send:
+            await self.bot.invoke(ctx)
+            overview = send.await_args.kwargs
+            self.assertIn("`ping`", {f.name: f.value for f in overview["embed"].fields}["Utils"])
+            view = overview["view"]
+            dynamic = next(option for option in view.category_select.options if option.label == "Dynamic")
+            interaction = NS(
+                user=ctx.author, data={"values": [dynamic.value]},
+                response=NS(edit_message=AsyncMock()),
+            )
+            await view._scheduled_task(view.category_select, interaction)
+            selected = interaction.response.edit_message.await_args.kwargs["embed"]
+            self.assertIn("`!command`", selected.description)
+            view.stop()
+
+            ctx = await self.prefix_context("!help command add", OWNER)
+            await self.bot.invoke(ctx)
+            usage = {f.name: f.value for f in send.await_args.kwargs["embed"].fields}["Usage"]
+            self.assertEqual(usage, "`!command add <name> <action> <args>`")
 
     async def test_only_owner_can_sync_and_guild_modes_require_a_server(self):
         self.assertIsNotNone(self.bot.get_command("sync"))

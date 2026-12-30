@@ -4,7 +4,8 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 
 ## Features
 
-- **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot.
+- **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot. Run supported actions with `/run`.
+- **Slash commands** — use Discord's command picker for bot administration, command and trigger management, and utilities.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
 - **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
@@ -29,7 +30,7 @@ schema_sqlite.sql SQLite schema (JSON list columns, INTEGER PRIMARY KEY)
 schema_mysql.sql  MySQL/MariaDB schema (JSON list columns, InnoDB, utf8mb4)
 cogs/
   admin.py        !admin add/remove/list — manages bot admins
-  dynamic.py      !command add/remove/list/actions — runtime custom commands and button clicks
+  dynamic.py      command add/remove/list/actions, /run, and persistent button clicks
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
   utils.py        !ping, !botinfo, !clear
 tests/
@@ -39,6 +40,7 @@ tests/
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
   test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
   test_help.py       embed-based help command and category dropdown tests
+  test_slash.py      slash invocation, autocomplete, and sync tests with mocked Discord and DB
 ```
 
 At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The PostgreSQL and MySQL backends retry the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
@@ -55,7 +57,7 @@ There are three levels:
 2. **Bot admins** — users stored in `bot_admins` (managed with `!admin add`). Can manage commands, triggers, and run `!clear`.
 3. **Everyone** — can run custom commands within their scope, use `!ping`, `!botinfo`, `!command list`, `!command actions`, `!trigger` (usage), and `!trigger list`.
 
-Authorization is checked in one predicate (`checks.admin_only`) so unauthorized users are always rejected silently — the bot behaves as if the command does not exist. Commands scoped to a server or channel are likewise silently ignored outside that scope; a missing required role produces a short message.
+Management authorization uses `checks.admin_only`. Unauthorized prefix invocations are silent. Slash invocations tell the user privately when they lack access. Commands scoped to a server or channel appear unknown outside that scope; a missing required role produces a short message.
 
 ### Actions
 
@@ -188,6 +190,39 @@ Example:
 !trigger add regex "^(hi|hey)$" random Hello | Howdy
 ```
 
+## Slash commands
+
+Invite the bot with the `bot` and `applications.commands` scopes. If sync fails with **Missing Access**, re-invite it with `applications.commands` and retry.
+
+| Slash command | What it does |
+|---|---|
+| `/ping`, `/botinfo` | Show latency and bot statistics. |
+| `/clear amount:` | Delete 1–100 messages in the current server and confirm privately. |
+| `/admin add user:`, `/admin remove user:`, `/admin list` | Manage or list bot admins. |
+| `/command add name: action: args:`, `/command remove name:`, `/command list`, `/command actions` | Manage and list custom commands and available actions. `/command list` accepts an optional `target` filter. |
+| `/trigger add match: pattern: action: args:`, `/trigger remove trigger_id:`, `/trigger list` | Manage and list message triggers. `/trigger list` accepts an optional `target` filter. |
+| `/run name:` | Run a custom command in the current server. |
+
+Slash replies are private. Slash management uses the same bot-owner and bot-admin rules as prefix management.
+
+For `/command add` and `/trigger add`, use the `role`, `channel`, and `server_only` options. A slash call can select one role and one channel. Prefix commands still accept repeated `--role` and `--channel` flags. Keep action arguments in `args`; for example, `/command add name:hello action:reply args:Hi {user}!`. Triggers always belong to the current server, so `server_only` does not change a trigger's server.
+
+When creating a `react` action through slash commands, Kahya checks emoji syntax at setup. Discord checks whether the emoji can be used when the action reacts to a real message.
+
+`/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons. The supported actions are `reply`, `embed`, `dm`, `random`, `role`, and `giverole`. Use the prefix for `react`, `dmusers`, `dmrole`, and `embedbutton`.
+
+### Publishing slash commands
+
+The bot owner can run these prefix commands:
+
+- `!sync` — publish the current slash commands globally.
+- `!sync guild` — copy the current global definitions to the current server and publish them there for testing.
+- `!sync clear` — remove the current server's copies. Globally published commands remain available.
+
+Startup does not sync by default. Set `DEV_GUILD_ID` to a test server's ID for guild-only startup sync. With `DEV_GUILD_ID` empty, set `SYNC_ON_START=true` to opt into global startup sync. The bot logs the number of slash commands synced. Custom command changes are available through `/run` without another sync.
+
+`!sync` reserves the prefix name `sync`. If you already have a custom command named `sync`, its database row is preserved, but the built-in now owns `!sync`. Re-create the custom command under a different name if it needs a prefix invocation.
+
 ## Setup
 
 ### Prerequisites
@@ -204,6 +239,8 @@ Copy `.env.example` to `.env` and fill in the values:
 |---|---|---|
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
+| `DEV_GUILD_ID` | empty | Sync slash commands only to this server on startup. |
+| `SYNC_ON_START` | `false` | Opt into global startup sync when `DEV_GUILD_ID` is empty. |
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
@@ -333,10 +370,10 @@ Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fet
 
 - Every command invocation is logged to `bot_logs` as `INFO`.
 - A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
-- Denied admin attempts are logged as `WARNING` and ignored silently.
+- Denied bot-admin checks are logged as `WARNING`. Prefix invocations are silent; slash invocations receive a private reply.
 - User input errors (bad arguments, cooldowns, missing permissions) are logged as `WARNING` and answered with a short usage/error message.
 - Unexpected failures are logged as `ERROR` with a traceback and answered with a generic error message.
-- Unknown commands, out-of-scope commands, and unauthorized users get no response at all.
+- Unknown and out-of-scope prefix commands are silent. Slash invocations outside the command's server or channel receive a private `Unknown command.` reply.
 
 ## Tests
 
@@ -348,6 +385,8 @@ python tests/test_db.py          # backend layer: real SQLite file + fake Postgr
 python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
+python tests/test_help.py        # embed help and category dropdown
+python tests/test_slash.py       # slash invocation, /run, sync, and extension loading
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; all five exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+Each exits non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
