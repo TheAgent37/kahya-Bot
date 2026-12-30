@@ -71,7 +71,10 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.load_extension(extension)
         self.bot.get_cog("Admin")._admin_ids.add(ADMIN)
 
-    def make_interaction(self, name, options=(), *, user_id=OWNER, resolved=None, autocomplete=False):
+    def make_interaction(
+        self, name, options=(), *, user_id=OWNER, resolved=None, autocomplete=False, bot=None
+    ):
+        bot = self.bot if bot is None else bot
         interaction = discord.Interaction(
             data={
                 "id": str(discord.utils.time_snowflake(discord.utils.utcnow())),
@@ -85,7 +88,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                 "member": {"user": user_data(user_id), "roles": [str(ROLE)], "permissions": "0", "flags": 0},
                 "data": {"name": name, "type": 1, "options": list(options), "resolved": resolved or {}},
             },
-            state=self.bot._connection,
+            state=bot._connection,
         )
         response = NS(defer=AsyncMock(), send_message=AsyncMock(), autocomplete=AsyncMock())
         response.is_done = lambda: bool(response.defer.await_count or response.send_message.await_count)
@@ -328,7 +331,6 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_owner_can_sync_and_guild_modes_require_a_server(self):
         self.assertIsNotNone(self.bot.get_command("sync"))
-        self.assertIsNone(self.bot.tree.get_command("sync"))
         with patch.object(self.bot.tree, "sync", new=AsyncMock(return_value=[])) as sync:
             for user_id in (ADMIN, USER):
                 send = await self.invoke_prefix("!sync", user_id)
@@ -340,6 +342,23 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
             send = await self.invoke_prefix("!sync", OWNER, in_guild=False)
             self.assertIn("globally", send.await_args.args[0])
             self.assertIsNone(sync.await_args.kwargs.get("guild"))
+
+    async def test_slash_sync_is_owner_only_and_private(self):
+        self.assertIsNotNone(self.bot.tree.get_command("sync"))
+        options = [{"name": "mode", "type": 3, "value": "guild"}]
+        with patch.object(self.bot.tree, "sync", new=AsyncMock(return_value=[])) as sync:
+            denied = self.make_interaction("sync", options, user_id=ADMIN)
+            await self.bot.tree._call(denied)
+            await asyncio.sleep(0)
+            self.assertIn("Only the bot owner", denied.followup.send.await_args.args[0])
+            self.assertTrue(denied.followup.send.await_args.kwargs["ephemeral"])
+            sync.assert_not_awaited()
+
+            allowed = self.make_interaction("sync", options)
+            await self.bot.tree._call(allowed)
+            self.assertIn("to this server", allowed.followup.send.await_args.kwargs["content"])
+            self.assertTrue(allowed.followup.send.await_args.kwargs["ephemeral"])
+            sync.assert_awaited_once_with(guild=self.guild)
 
     async def test_sync_guild_and_clear_publish_only_the_current_guild(self):
         self.assertIsNotNone(self.bot.get_command("sync"))
@@ -357,6 +376,66 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({cmd.name for cmd in self.bot.tree.get_commands()}, global_names)
             self.assertEqual(sync.await_count, 2)
 
+    async def test_command_mode_controls_dispatch_and_preserves_opt_in_sync(self):
+        cases = (
+            ("", True, True, True),
+            ("both", True, True, False),
+            ("prefix", True, False, True),
+            (" SLASH ", False, True, True),
+            ("slash", False, True, False),
+        )
+        for mode, prefix, slash, startup_sync in cases:
+            with self.subTest(mode=mode, startup_sync=startup_sync), patch.dict(
+                os.environ, COMMAND_MODE=mode, DEV_GUILD_ID=str(GUILD) if startup_sync else "",
+                SYNC_ON_START="true" if startup_sync else "false",
+            ):
+                async with botmod.Bot() as bot:
+                    bot._connection.user = discord.ClientUser(state=bot._connection, data=user_data(BOT))
+                    with patch.object(botmod, "create_database", new=AsyncMock(return_value=self.bot.db)), \
+                         patch.object(bot.tree, "sync", new=AsyncMock(return_value=[])) as sync:
+                        await bot.setup_hook()
+
+                    message = NS(content="!ping", author=NS(id=USER, bot=False), _state=bot._connection)
+                    self.assertEqual((await bot.get_context(message)).valid, prefix)
+                    self.assertEqual(bot.help_command is not None, prefix)
+                    for name in ("ping", "run", "sync"):
+                        self.assertEqual(bot.tree.get_command(name) is not None, slash, name)
+                    self.assertEqual(sync.await_count, int(slash and startup_sync))
+
+                    if slash and not prefix:
+                        interaction = self.make_interaction("ping", user_id=USER, bot=bot)
+                        with patch.object(type(bot), "latency", 0.042):
+                            await bot.tree._call(interaction)
+                        self.assertIn("Pong", interaction.followup.send.await_args.kwargs["content"])
+                        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+
+    async def test_invalid_command_mode_fails_with_a_configuration_error(self):
+        with patch.dict(os.environ, COMMAND_MODE="invalid"):
+            with self.assertRaisesRegex(ValueError, "COMMAND_MODE"):
+                botmod.Bot()
+
+    async def test_prefix_mode_clears_only_the_requested_scope(self):
+        other_guild = discord.Object(id=GUILD + 1)
+        for guild in (self.guild, other_guild):
+            self.bot.tree.copy_global_to(guild=guild)
+
+        async def capture_commands(*, guild):
+            return self.bot.tree.get_commands(guild=guild)
+
+        with patch.object(self.bot, "command_mode", "prefix", create=True), \
+             patch.object(self.bot.tree, "sync", new=AsyncMock(side_effect=capture_commands)) as sync:
+            reply = await self.invoke_prefix("!sync clear", OWNER)
+            self.assertIn("Cleared this server's slash commands", reply.await_args.args[0])
+            self.assertEqual(self.bot.tree.get_commands(guild=self.guild), [])
+            self.assertTrue(self.bot.tree.get_commands())
+            self.assertTrue(self.bot.tree.get_commands(guild=other_guild))
+
+            reply = await self.invoke_prefix("!sync", OWNER)
+            self.assertIn("Cleared global slash commands", reply.await_args.args[0])
+            self.assertEqual(self.bot.tree.get_commands(), [])
+            self.assertTrue(self.bot.tree.get_commands(guild=other_guild))
+            self.assertEqual([call.kwargs["guild"] for call in sync.await_args_list], [self.guild, None])
+
     async def test_startup_sync_opt_in_and_extension_load_smoke(self):
         scenarios = (
             ("", "false", False, None),
@@ -372,7 +451,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                         commands = bot.tree.get_commands(guild=guild)
                         self.assertEqual(
                             {cmd.name for cmd in commands},
-                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run"},
+                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run", "sync"},
                         )
                         return commands
 

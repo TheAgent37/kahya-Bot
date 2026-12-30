@@ -40,7 +40,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 - Sets up extensions/cogs on start
 - Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; runtime dynamic commands are grouped under "Custom Commands" and other cogless commands under "Other Commands". If the bot lacks Embed Links, help falls back to clipped plain text.
 - Defers hybrid interactions ephemerally before command checks or logging, and handles both prefix and app-command errors. `NotAuthorized` and `OutOfScope` are silent for prefix commands; slash invocations get an ephemeral response and a warning log.
-- Registers owner-only `!sync`, `!sync guild`, and `!sync clear`. Startup sync is opt-in via `DEV_GUILD_ID` or `SYNC_ON_START`.
+- Registers owner-only sync as `!sync [guild|clear]` and `/sync [mode:]` in the applicable command modes. In `prefix` mode, startup leaves Discord registrations alone; `!sync` clears global slash commands and `!sync clear` clears the current server's copies.
 - Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
 - Implements graceful shutdown
 
@@ -173,6 +173,7 @@ Handles restrictions on where and who can use commands/triggers:
 - `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
 - `DEV_GUILD_ID`: optional server ID; copies global commands and syncs only that server on startup.
 - `SYNC_ON_START`: defaults to `false`; `true` opts into global startup sync when `DEV_GUILD_ID` is empty.
+- `COMMAND_MODE`: `both` (default), `slash`, or `prefix`. Read at startup; `prefix` skips startup sync, and `slash` disables prefix dispatch.
 - Optional proxy settings for Discord API calls
 - Owner IDs for multi-owner setups (empty falls back to the Discord application owner/team)
 - Command prefix configuration

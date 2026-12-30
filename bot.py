@@ -26,7 +26,12 @@ PREFIX = os.getenv("BOT_PREFIX", "").strip() or "!"
 DEFAULT_LOG_RETENTION_DAYS = 30
 
 
-@commands.command(name="sync", usage="[guild|clear]", ignore_extra=False)
+@commands.hybrid_command(name="sync", usage="[guild|clear]", ignore_extra=False)
+@app_commands.describe(mode="Publish or clear commands in this server (omit for global sync)")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="guild", value="guild"),
+    app_commands.Choice(name="clear", value="clear"),
+])
 @commands.is_owner()
 async def sync_command(ctx: commands.Context, mode: str | None = None) -> None:
     """Publish slash commands globally or publish/clear them in this server (owner only)."""
@@ -39,9 +44,11 @@ async def sync_command(ctx: commands.Context, mode: str | None = None) -> None:
             raise commands.NoPrivateMessage()
         guild = ctx.guild
 
-    count = await ctx.bot.sync_application_commands(guild=guild, clear=mode == "clear")
-    if mode == "clear":
-        await ctx.send(f"Cleared this server's slash commands ({count} remaining).")
+    clear = mode == "clear" or ctx.bot.command_mode == "prefix"
+    count = await ctx.bot.sync_application_commands(guild=guild, clear=clear)
+    if clear:
+        scope = "this server's" if guild is not None else "global"
+        await ctx.send(f"Cleared {scope} slash commands ({count} remaining).")
     elif guild is not None:
         await ctx.send(f"Synced {count} slash commands to this server.")
     else:
@@ -90,13 +97,18 @@ class Bot(commands.Bot):
     db: Database
 
     def __init__(self) -> None:
+        self.command_mode = os.getenv("COMMAND_MODE", "both").strip().lower() or "both"
+        if self.command_mode not in ("both", "slash", "prefix"):
+            raise ValueError("COMMAND_MODE must be one of: both, slash, prefix")
+
+        prefix_enabled = self.command_mode != "slash"
         intents = discord.Intents.default()
         intents.message_content = True
         # Needed so role.members is populated for the dmrole action.
         intents.members = True
         super().__init__(
-            command_prefix=PREFIX,
-            help_command=KahyaHelp(),
+            command_prefix=PREFIX if prefix_enabled else (),
+            help_command=KahyaHelp() if prefix_enabled else None,
             owner_ids=_owner_ids(),
             intents=intents,
             proxy=os.getenv("DISCORD_PROXY") or None,
@@ -124,7 +136,10 @@ class Bot(commands.Bot):
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             logger.info("Loaded extension %s", ext)
-        await self._sync_on_start()
+        if self.command_mode == "prefix":
+            self.tree.clear_commands(guild=None)
+        else:
+            await self._sync_on_start()
         if not self._purge_logs_loop.is_running():
             self._purge_logs_loop.start()
 
@@ -152,11 +167,10 @@ class Bot(commands.Bot):
         self, *, guild: discord.abc.Snowflake | None = None, clear: bool = False,
     ) -> int:
         async with self._sync_lock:
-            if guild is not None:
-                if clear:
-                    self.tree.clear_commands(guild=guild)
-                else:
-                    self.tree.copy_global_to(guild=guild)
+            if clear:
+                self.tree.clear_commands(guild=guild)
+            elif guild is not None:
+                self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
         destination = f"to guild {guild.id}" if guild is not None else "globally"
         logger.info("Synced %d slash commands %s", len(synced), destination)

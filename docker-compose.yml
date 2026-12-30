@@ -14,6 +14,9 @@ services:
       # environment overrides SQLITE_PATH from .env, even if it is set to bot.db.
       SQLITE_PATH: /data/kahya.db
       BOT_PREFIX: ${BOT_PREFIX:-!}
+      COMMAND_MODE: ${COMMAND_MODE:-both}
+      DEV_GUILD_ID: ${DEV_GUILD_ID:-}
+      SYNC_ON_START: ${SYNC_ON_START:-false}
       LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
       OWNER_IDS: ${OWNER_IDS:-}
       DISCORD_PROXY: ${DISCORD_PROXY:-}

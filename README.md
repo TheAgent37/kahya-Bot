@@ -202,6 +202,7 @@ Invite the bot with the `bot` and `applications.commands` scopes. If sync fails 
 | `/command add name: action: args:`, `/command remove name:`, `/command list`, `/command actions` | Manage and list custom commands and available actions. `/command list` accepts an optional `target` filter. |
 | `/trigger add match: pattern: action: args:`, `/trigger remove trigger_id:`, `/trigger list` | Manage and list message triggers. `/trigger list` accepts an optional `target` filter. |
 | `/run name:` | Run a custom command in the current server. |
+| `/sync [mode:]` | Publish slash commands globally or publish/clear them in the current server (bot owner only). |
 
 Slash replies are private. Slash management uses the same bot-owner and bot-admin rules as prefix management.
 
@@ -211,17 +212,33 @@ When creating a `react` action through slash commands, Kahya checks emoji syntax
 
 `/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons. The supported actions are `reply`, `embed`, `dm`, `random`, `role`, and `giverole`. Use the prefix for `react`, `dmusers`, `dmrole`, and `embedbutton`.
 
-### Publishing slash commands
+### Choosing a command mode
 
-The bot owner can run these prefix commands:
+Set `COMMAND_MODE` in the environment or Portainer stack variables and restart the bot:
 
-- `!sync` — publish the current slash commands globally.
-- `!sync guild` — copy the current global definitions to the current server and publish them there for testing.
-- `!sync clear` — remove the current server's copies. Globally published commands remain available.
+| `COMMAND_MODE` | Commands available |
+|---|---|
+| `both` (default) | Prefix and slash commands. |
+| `slash` | Slash commands only. Use startup sync for the first publication; prefix-only commands such as `!help` and actions such as posting `embedbutton` panels are unavailable. |
+| `prefix` | Prefix commands only. Previously published slash commands may still appear in Discord until the bot owner clears those registrations as shown below. |
 
-Startup does not sync by default. Set `DEV_GUILD_ID` to a test server's ID for guild-only startup sync. With `DEV_GUILD_ID` empty, set `SYNC_ON_START=true` to opt into global startup sync. The bot logs the number of slash commands synced. Custom command changes are available through `/run` without another sync.
+Automatic message triggers and existing panel buttons work in all three modes.
 
-`!sync` reserves the prefix name `sync`. If you already have a custom command named `sync`, its database row is preserved, but the built-in now owns `!sync`. Re-create the custom command under a different name if it needs a prefix invocation.
+### Publishing or clearing slash commands
+
+Use the command form allowed by your mode. Sync is restricted to the bot owner.
+
+| Prefix | Slash | With slash commands enabled |
+|---|---|---|
+| `!sync` | `/sync` | Publish the current slash commands globally. |
+| `!sync guild` | `/sync mode:guild` | Publish copies of the global definitions to the current server for testing. |
+| `!sync clear` | `/sync mode:clear` | Remove the current server's copies. Globally published commands remain available. |
+
+In `prefix` mode, startup never modifies Discord's slash registrations. When you want to remove them, run `!sync` for the global commands and `!sync clear` (or `!sync guild`) in each server with its own copies.
+
+In `both` and `slash` modes, startup sync is opt-in. Set `DEV_GUILD_ID` to a test server's ID for guild-only startup sync. With `DEV_GUILD_ID` empty, set `SYNC_ON_START=true` for global startup sync. In `slash` mode, use this to publish `/sync` for the first time or to restore it if you cleared the only copy. Custom command changes are available through `/run` without another sync.
+
+The built-in sync command reserves the name `sync`. Any existing custom command with that name stays in the database and can be re-created under a different name.
 
 ## Setup
 
@@ -239,6 +256,7 @@ Copy `.env.example` to `.env` and fill in the values:
 |---|---|---|
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
+| `COMMAND_MODE` | `both` | Choose `both`, `slash`, or `prefix`. Takes effect after restart. |
 | `DEV_GUILD_ID` | empty | Sync slash commands only to this server on startup. |
 | `SYNC_ON_START` | `false` | Opt into global startup sync when `DEV_GUILD_ID` is empty. |
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
