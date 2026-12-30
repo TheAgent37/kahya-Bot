@@ -34,6 +34,13 @@ def role_data(role_id):
     return {"id": str(role_id), "name": "Test role", "permissions": "0", "position": 0}
 
 
+def command_row(name="sample", *, guild_id=None, roles=(), channels=(), action="reply"):
+    return {
+        "name": name, "guild_id": guild_id, "required_roles": list(roles),
+        "channel_ids": list(channels), "action_type": action, "reply_text": "Hi {username}",
+    }
+
+
 class SlashTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = botmod.Bot()
@@ -208,6 +215,70 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         reply = interaction.response.send_message.await_args
         self.assertEqual(reply.args[0], "Unknown command.")
         self.assertTrue(reply.kwargs["ephemeral"])
+
+    async def test_run_autocomplete_only_suggests_commands_the_caller_can_run(self):
+        self.assertIsNotNone(self.bot.tree.get_command("run"))
+        self.bot.db.fetch.reset_mock()
+        self.bot.db.fetch.return_value = [
+            command_row("test-global"),
+            command_row("test-guild", guild_id=GUILD, roles=[ROLE], channels=[CHANNEL]),
+            command_row("test-other-guild", guild_id=GUILD + 50),
+            command_row("test-other-channel", guild_id=GUILD, channels=[CHANNEL + 50]),
+            command_row("test-other-role", guild_id=GUILD, roles=[ROLE + 50]),
+            command_row("test-prefix-only", action="embedbutton"),
+            *[command_row(f"test-visible-{i:02}") for i in range(30)],
+        ]
+        interaction = self.make_interaction(
+            "run", [{"name": "name", "type": 3, "value": "TEST", "focused": True}],
+            user_id=USER, autocomplete=True,
+        )
+        await self.bot.tree._call(interaction)
+        interaction.response.defer.assert_not_awaited()
+        choices = interaction.response.autocomplete.await_args.args[0]
+        self.assertEqual(
+            [choice.value for choice in choices],
+            ["test-global", "test-guild", *[f"test-visible-{i:02}" for i in range(23)]],
+        )
+        self.bot.db.fetch.assert_awaited_once()
+        query, guild_id, search = self.bot.db.fetch.await_args.args
+        self.assertIn("guild_id = $1", query)
+        self.assertEqual((guild_id, search), (GUILD, "test%"))
+
+    async def test_run_rejects_non_whitelisted_actions(self):
+        self.assertIsNotNone(self.bot.tree.get_command("run"))
+        for action in ("dmusers", "dmrole", "embedbutton", "react"):
+            with self.subTest(action=action):
+                self.bot.db.fetchrow.return_value = command_row(action, action=action)
+                interaction = self.make_interaction("run", [{"name": "name", "type": 3, "value": action}])
+                await self.bot.tree._call(interaction)
+                interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+                reply = interaction.followup.send.await_args
+                self.assertEqual(reply.args[0], "This command is prefix-only.")
+                self.assertTrue(reply.kwargs["ephemeral"])
+                self.assertEqual(reply.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+    async def test_run_rechecks_scope_before_reporting_the_whitelist(self):
+        self.assertIsNotNone(self.bot.tree.get_command("run"))
+        self.bot.db.fetchrow.return_value = command_row("moved", channels=[CHANNEL + 50], action="dmrole")
+        interaction = self.make_interaction("run", [{"name": "name", "type": 3, "value": "moved"}])
+        await self.bot.tree._call(interaction)
+        self.assertEqual(interaction.followup.send.await_args.args[0], "Unknown command.")
+        self.assertIn(("WARNING", "run", OWNER), [c.args[1:] for c in self.bot.db.execute.await_args_list])
+
+    async def test_run_shares_button_throttle_and_uses_the_invoker_for_placeholders(self):
+        self.assertIsNotNone(self.bot.tree.get_command("run"))
+        self.bot.db.fetchrow.return_value = command_row("shared")
+        interaction = self.make_interaction("run", [{"name": "name", "type": 3, "value": "shared"}], user_id=USER)
+        await self.bot.tree._call(interaction)
+        self.assertEqual(interaction.followup.send.await_args.args[0], "Hi tester")
+        self.assertIn(("INFO", "run:shared", USER), [c.args[1:] for c in self.bot.db.execute.await_args_list])
+
+        button = self.make_interaction("run", user_id=USER)
+        button.type = discord.InteractionType.component
+        await self.bot.get_cog("Dynamic").handle_button(button, "shared")
+        button.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertEqual(button.followup.send.await_args.args[0], "Slow down a little.")
+        self.bot.db.fetchrow.assert_awaited_once()
 
 
 if __name__ == "__main__":

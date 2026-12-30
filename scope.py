@@ -96,7 +96,7 @@ def channel_allowed(channel, channel_ids) -> bool:
     if not channel_ids:
         return True
     candidates = (
-        channel.id,
+        getattr(channel, "id", None),
         getattr(channel, "parent_id", None),
         getattr(channel, "category_id", None),
     )
