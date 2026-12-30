@@ -1,7 +1,7 @@
 services:
   bot:
-    build: .
-    pull_policy: build
+    image: ghcr.io/theagent37/kahya-bot:latest
+    pull_policy: always
     restart: unless-stopped
     # Optional: .env is loaded if present, but not required (e.g. Portainer).
     env_file:
