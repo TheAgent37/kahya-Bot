@@ -66,6 +66,7 @@ class Bot(commands.Bot):
             owner_ids=_owner_ids(),
             intents=intents,
             proxy=os.getenv("DISCORD_PROXY") or None,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         self.start_time = datetime.now(timezone.utc)
         self.log_retention_days = _log_retention_days()

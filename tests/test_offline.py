@@ -213,6 +213,12 @@ async def main():
     names = {c.name for c in bot.commands}
     check("extensions load, built-ins registered", {"admin", "command", "trigger", "ping", "botinfo", "clear"} <= names, names)
     check("prefix comes from BOT_PREFIX", bot.command_prefix == "!")
+    mentions = bot.allowed_mentions
+    check(
+        "bot disables mentions by default",
+        mentions is not None and mentions.to_dict() == discord.AllowedMentions.none().to_dict(),
+        mentions,
+    )
 
     # -- built-ins
     out, logs = await say(bot, "!ping", user, a1)
