@@ -263,7 +263,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. `postgres` is the default when the bot is run directly; the base Docker Compose file defaults to `sqlite`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). Defaults to `bot.db` outside Docker; the base Docker Compose file forces `/data/kahya.db` on the `kahya-data` volume. |
-| `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
+| `DB_HOST` | — (required when `DB_TYPE=postgres`) | PostgreSQL host (the container name on `DB_NETWORK` in Docker). Ignored for SQLite and MySQL. |
 | `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
 | `POSTGRES_USER` | `botuser` | PostgreSQL user (when `DB_TYPE=postgres`). |
 | `POSTGRES_PASSWORD` | — | PostgreSQL password (when `DB_TYPE=postgres`). |
@@ -362,7 +362,7 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
 ```
 
-The base file needs no external network, so SQLite works without `DB_NETWORK`. Both overlays join the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`), and fail fast if `DB_NETWORK` is missing.
+The base file needs no external network, so SQLite works without `DB_NETWORK`. Both overlays join the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`), and fail fast if `DB_NETWORK` is missing. The PostgreSQL overlay also requires `DB_HOST`.
 
 ### Local
 

@@ -2,6 +2,8 @@
 # Usage: docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 services:
   bot:
+    environment:
+      DB_HOST: ${DB_HOST:?set DB_HOST in .env}
     networks:
       - default
       - dbnet
