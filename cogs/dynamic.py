@@ -54,7 +54,7 @@ def _check_scope(scope, guild, channel, member) -> None:
             raise commands.MissingAnyRole(sorted(scope.role_ids))
 
 
-class Dynamic(commands.Cog):
+class Dynamic(commands.Cog, description="Manage custom commands created at runtime."):
     """Database-backed commands registered at runtime."""
 
     def __init__(self, bot: commands.Bot) -> None:

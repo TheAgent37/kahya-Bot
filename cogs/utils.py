@@ -40,7 +40,7 @@ def _fmt_uptime(delta) -> str:
     return " ".join(parts)
 
 
-class Utils(commands.Cog):
+class Utils(commands.Cog, description="Built-in utility commands."):
     """Built-in utility commands."""
 
     def __init__(self, bot: commands.Bot) -> None:
