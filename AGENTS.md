@@ -34,7 +34,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ### Bot Class (bot.py)
 
 The main `Bot` class extends `discord.ext.commands.Bot` and:
-- Initializes with Discord intents (`message_content` and `members` enabled; `members` is needed for `dmrole`)
+- Initializes with Discord intents (`message_content` and `members` enabled; both are privileged, so they must also be enabled in the Developer Portal; `members` is what `dmrole` relies on)
 - Manages the database backend selected by `DB_TYPE` (PostgreSQL, MySQL, or SQLite)
 - Sets up extensions/cogs on start
 - Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; runtime dynamic commands are grouped under "Custom Commands" and other cogless commands under "Other Commands". If the bot lacks Embed Links, help falls back to clipped plain text.
@@ -101,7 +101,7 @@ Actions define what happens when commands or triggers are executed:
 - **ReplyAction**: Send a message to channel
 - **EmbedAction**: Create and send an embed message  
 - **DmAction**: Send a direct message to user
-- **DmUsersAction**: DM up to 25 listed users (commands only; bot targets rejected at parse, self/bots skipped at run)
+- **DmUsersAction**: DM up to 25 listed users (commands only; bot targets are rejected at parse only when the account is in the bot's cache; at run, self/bots are skipped and non-members count as failed)
 - **DmRoleAction**: DM members of a role (commands only; max 50 members; resolves role at parse, members at run via `guild.get_role(id).members`)
 - **ReactAction**: Add reactions to triggering message
 - **RandomAction**: Choose random option from list
@@ -151,19 +151,26 @@ Handles restrictions on where and who can use commands/triggers:
 
 ### Security
 - Role permission validation for sensitive actions
-- Escaping of user input in messages  
+- Mentions in action output and button replies are suppressed (allowed_mentions=none); names and IDs are validated before use
 - Prevention of dangerous role assignments
 - Persistent buttons always run as the presser with per-click scope/role re-checks and a strict target-action whitelist; all button replies are ephemeral and use `allowed_mentions=none`
 - Rate limiting on trigger execution
 
 ## Environment Setup
 
-### Required Variables (.env)
+### Environment Variables (.env)
+
+Required:
 - `DISCORD_TOKEN`: Discord bot token
-- Database connection parameters: host, port, user, password, database name 
-- `DB_TYPE`: `postgres` (default), `sqlite`, or `mysql`
-- `SQLITE_PATH`: SQLite file path when `DB_TYPE=sqlite`; defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db` (environment overrides `.env`)
-- Discord Developer Portal intents: Message Content (required) and Server Members (required for `dmrole`)
+- Discord Developer Portal intents: Message Content and Server Members (both required; the bot requests both at startup)
+
+Database (depends on `DB_TYPE`):
+- `DB_TYPE`: `postgres` (code default), `sqlite`, or `mysql` (the base compose file defaults to `sqlite`)
+- PostgreSQL: `DB_HOST`, `DB_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_POOL_MAX`
+- MySQL: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`, `MYSQL_POOL_MAX`
+- SQLite: `SQLITE_PATH` (defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db`; environment overrides `.env`)
+
+Optional:
 - `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
 - Optional proxy settings for Discord API calls
 - Owner IDs for multi-owner setups (empty falls back to the Discord application owner/team)

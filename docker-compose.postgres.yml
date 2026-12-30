@@ -1,5 +1,5 @@
 # Overlay for an existing PostgreSQL container on an external Docker network.
-# Usage: docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+# Usage: docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 services:
   bot:
     networks:

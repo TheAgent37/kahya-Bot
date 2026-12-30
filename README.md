@@ -8,9 +8,9 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
 - **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
-- **Role-based bot administration** — the bot owner plus a DB-backed admin list manage content.
+- **User-based bot administration** — the bot owner(s) (`OWNER_IDS`, or the Discord application owner/team when empty) plus a DB-backed list of admin users manage content.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
-- **PostgreSQL, MySQL, or SQLite** — choose the backend with `DB_TYPE`; SQLite needs no database server and keeps everything in one file.
+- **PostgreSQL, MySQL, or SQLite** — choose the backend with `DB_TYPE`; SQLite needs no database server and keeps everything in one database file (SQLite's `-wal`/`-shm` side files appear next to it while the bot runs).
 - **Docker deployment** — small Alpine image, non-root user, connects to an existing Postgres/MySQL container or a mounted SQLite volume.
 
 ## How it works
@@ -41,7 +41,7 @@ tests/
   test_help.py       embed-based help command and category dropdown tests
 ```
 
-At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The PostgreSQL and MySQL backends retry the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
+At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. Each cog restores its state from the database:
 
 - **Admin** caches the `bot_admins` table in memory.
 - **Dynamic** reads all `dynamic_commands` and registers each one as a real `discord.py` command.
@@ -66,7 +66,7 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `reply` | `reply <text>` | Sends a plain message via the channel. |
 | `embed` | `embed <title> \| <description>` | Title is optional; description required; title max 256 chars. |
 | `dm` | `dm <text>` | DMs the invoking user. Replies with a hint if DMs are closed. |
-| `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. Targets are validated at creation (mentions or numeric IDs; bots rejected). Skips the invoker and bots; closed DMs count as failed. Commands only. |
+| `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. Targets are validated at creation (mentions or numeric IDs); an account the bot already knows to be a bot (cached as a server member or user) is rejected at creation. At run time bots and the invoker are skipped; IDs that are not members of the server and closed DMs count as failed. Commands only. |
 | `dmrole` | `dmrole <@role \| name \| id> \| <text>` | DMs every member with the role. Server-only, max 50 members; skips the invoker and bots; closed DMs count as failed. Commands only. |
 | `react` | `react <emoji> [emoji ...]` | 1–5 emojis; validated at creation time. |
 | `random` | `random <option 1> \| <option 2> \| ...` | At least 2 options. |
@@ -76,11 +76,11 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 
 Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
 
-Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`. For button clicks the action cooldown is tracked per target command, so different buttons on a panel can be clicked separately. Button clicks also have a 3-second per-user, per-command throttle (`Slow down a little.`).
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. A second call within the window returns `Try again in Ns.`. For button clicks the action cooldown is tracked per target command (each panel has a single button that runs one target command). Button clicks also have a 3-second per-user, per-command throttle (`Slow down a little.`).
 
 Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`. In `dmusers` and `dmrole`, placeholders are filled from the invoking user, not each recipient.
 
-`dmusers` and `dmrole` send one DM per recipient with a 1-second pause between sends, then reply with `Delivered: X, failed: Y`. Recipients who cannot be resolved (for example, users who left the server) and closed DMs count as failed without stopping the rest; bots and the invoking user are skipped. Both actions are rejected by `!trigger add`, as is `embedbutton`. `dmrole` requires the **Server Members Intent** to be enabled in the Discord Developer Portal (the bot enables it); without it role member lists are empty. Discord may rate-limit or restrict bots that send bulk DMs, so use these actions sparingly.
+`dmusers` and `dmrole` send one DM per recipient with a 1-second pause between sends, then reply with `Delivered: X, failed: Y`. Recipients who cannot be resolved (for example, users who left the server) and closed DMs count as failed without stopping the rest; bots and the invoking user are skipped. Both actions are rejected by `!trigger add`, as is `embedbutton`. The bot always requests the **Server Members Intent** (`dmrole` relies on it), so it must be enabled in the Discord Developer Portal; otherwise Discord refuses the gateway connection (`PrivilegedIntentsRequired`, "Disallowed intent(s)") and the bot does not start. Discord may rate-limit or restrict bots that send bulk DMs, so use these actions sparingly.
 
 `role` and `giverole` refuse to assign:
 
@@ -102,7 +102,7 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 - `react`, `dmusers`, `dmrole`, and `embedbutton` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). `embedbutton` cannot be used in triggers.
 - The command runs as the presser. The identity comes from the Discord interaction itself; no user ID is passed or parsed, and the panel creator's identity or permissions are never used.
 - Replies sent by the button target are ephemeral (visible only to the presser).
-- The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). A role at or above the bot's highest role is therefore rejected with `I can't assign that role.` before Discord is called; a `discord.Forbidden` response from Discord maps to the error `I don't have permission to change that role.`; `role` then toggles the role, while `giverole` only adds it if the presser does not already have it.
+- The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). If the role is missing, the presser sees `That role no longer exists.` If it has dangerous permissions or is no longer assignable, the presser sees `I can't assign that role.` Both checks happen before any attempt to change the role. `role` toggles the role, while `giverole` only adds it if the presser does not already have it. If Discord returns `discord.Forbidden` when the bot tries to change the role, the presser sees `I don't have permission to change that role.` When the command is created, the check is stricter: `@everyone`, managed roles, roles with moderation/admin permissions, and roles at or above the bot's top role are refused (the last with `That role is above my highest role, so I can't assign it.`).
 - Label: 1–80 characters. Title: optional, max 256 characters. Description: required, max 2000 characters; it may contain `|`.
 - `!command remove <command>` immediately disables existing panel buttons that target that command (the panel message itself stays until you delete it).
 - Restrict the panel command itself with `--role`/`--channel`: any custom command can be run by everyone in its scope, so an unrestricted panel can be pressed by everyone too.
@@ -151,7 +151,7 @@ Examples:
 !command add hello reply Hi {user} from {server}!
 !command add rules embed Rules | No spam {username}
 !command add coin random Heads | Tails
-!command add vip reply --role VIP --channel #general Welcome!
+!command add vip reply --role "VIP" --channel "general" Welcome!
 !command add dmme dm secret for {username}
 ```
 
@@ -194,7 +194,7 @@ Example:
 
 - Python 3.13 (Docker image uses `python:3.13-alpine`)
 - PostgreSQL (default backend), MySQL 8+/MariaDB, **or** SQLite (built into Python; `aiosqlite` is installed from `requirements.txt`)
-- A Discord bot token with the **Message Content** and **Server Members** intents enabled in the Discord Developer Portal (Server Members is required for `dmrole`)
+- A Discord bot token with the **Message Content** and **Server Members** intents enabled in the Discord Developer Portal (the bot requests both at startup and will not connect without them)
 
 ### Environment variables
 
@@ -206,7 +206,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `BOT_PREFIX` | `!` | Command prefix. |
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
-| `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. |
+| `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. `postgres` is the default when the bot is run directly; the base Docker Compose file defaults to `sqlite`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). Defaults to `bot.db` outside Docker; the base Docker Compose file forces `/data/kahya.db` on the `kahya-data` volume. |
 | `DB_HOST` | `db` | PostgreSQL host (when `DB_TYPE=postgres`). |
 | `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
@@ -225,7 +225,7 @@ Copy `.env.example` to `.env` and fill in the values:
 
 ### SQLite (no database server)
 
-Set `DB_TYPE=sqlite` in `.env` to use a single local file instead of PostgreSQL:
+Set `DB_TYPE=sqlite` in `.env` to use a local database file instead of PostgreSQL:
 
 ```env
 DISCORD_TOKEN=...
@@ -237,7 +237,13 @@ SQLITE_PATH=bot.db
 
 Outside Docker, `SQLITE_PATH=bot.db` is fine. When running in Docker, the path must be `/data/kahya.db` so the database lives on the `kahya-data` volume; the base compose file forces this (see [Docker](#docker)).
 
-No PostgreSQL container or Docker network is needed. The database file (and its parent directory) is created automatically on first start; keep the file backed up.
+No PostgreSQL container or Docker network is needed. The database file (and its parent directory) is created automatically on first start.
+
+The database runs in WAL mode, so while the bot is running you will also see `kahya.db-wal` and `kahya.db-shm` next to the database file. Copying only `kahya.db` from a running bot can give an incomplete backup. Either stop the bot first (a clean shutdown merges the WAL back into the main file) and copy the file, or take an online backup with SQLite's backup API:
+
+```bash
+docker compose exec bot python -c "import sqlite3; s=sqlite3.connect('/data/kahya.db'); d=sqlite3.connect('/data/backup.db'); s.backup(d); d.close(); s.close()"
+```
 
 ### MySQL / MariaDB
 
@@ -269,7 +275,7 @@ DB_TYPE=sqlite
 Then:
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 The `kahya-data` volume is mounted at `/data`, where the SQLite database lives at `/data/kahya.db`, so it survives container rebuilds and recreation. The image runs as the non-root `botuser`. Note that `docker compose down -v` deletes the `kahya-data` volume and therefore the database.
@@ -296,9 +302,9 @@ DB_HOST=your_postgres_container
 
 ```bash
 # PostgreSQL
-docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 # MySQL / MariaDB
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
 ```
 
 The base file needs no external network, so SQLite works without `DB_NETWORK`. Both overlays join the default network (for Discord access) and `dbnet` (the external `DB_NETWORK`), and fail fast if `DB_NETWORK` is missing.
@@ -317,7 +323,7 @@ python bot.py
 Three backends are available, selected by `DB_TYPE`:
 
 - **PostgreSQL** (default) — uses `asyncpg` and `schema.sql`. Applied automatically at every startup; idempotent (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`).
-- **SQLite** — uses `aiosqlite` and `schema_sqlite.sql`. Data lives in the single file at `SQLITE_PATH` (default `bot.db`), created automatically. List columns are stored as JSON text; the schema is applied at startup and is idempotent.
+- **SQLite** — uses `aiosqlite` and `schema_sqlite.sql`. Data lives in the database file at `SQLITE_PATH` (default `bot.db`), created automatically; SQLite's `-wal`/`-shm` side files sit next to it while the bot runs. List columns are stored as JSON text; the schema is applied at startup and is idempotent.
 - **MySQL / MariaDB** — uses `aiomysql` and `schema_mysql.sql` with InnoDB/`utf8mb4` tables. Lists are stored in `JSON` columns, and the schema (`CREATE TABLE IF NOT EXISTS`) is applied at startup. The bot translates PostgreSQL-style `ON CONFLICT` clauses to `ON DUPLICATE KEY UPDATE`, uses `lastrowid` for inserted trigger IDs, and emulates `DELETE ... RETURNING` with a lookup before the delete (the cogs use plain guarded `DELETE` statements with row counts instead).
 
 All three schemas define the same tables:
@@ -348,6 +354,7 @@ python tests/test_db.py          # backend layer: real SQLite file + fake Postgr
 python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
+python tests/test_help.py        # embed help command and category dropdown (fake Discord objects)
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; all five exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+Each prints `PASS`/`FAIL` per check and a summary; all six exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
