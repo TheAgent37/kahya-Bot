@@ -107,7 +107,7 @@ Actions define what happens when commands or triggers are executed:
 - **EmbedAction**: Create and send an embed message  
 - **DmAction**: Send a direct message to user
 - **DmUsersAction**: DM up to 25 listed users (commands only; bot targets are rejected at parse only when the account is in the bot's cache; at run, self/bots are skipped and non-members count as failed)
-- **DmRoleAction**: DM members of a role (commands only; max 50 members; resolves role at parse, members at run via `guild.get_role(id).members`)
+- **DmRoleAction**: DM members of a role (commands only; max 50 recipients (bots and the invoker are not counted); resolves role at parse, members at run via `guild.get_role(id).members`; replies `No one to message in that role.` when nobody is eligible)
 - **ReactAction**: Add reactions to triggering message
 - **RandomAction**: Choose random option from list
 - **RoleAction**: Toggle a role for the user (with permission checks)

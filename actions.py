@@ -283,7 +283,7 @@ class DmUsersAction(Action):
 class DmRoleAction(Action):
     name = "dmrole"
     usage = "dmrole <@role | role name | role id> | <text>"
-    description = "DM every member with a role (max 50 members)."
+    description = "DM up to 50 recipients with a role, excluding bots and the invoker."
     allow_in_triggers = False
 
     async def parse(self, ctx, arg):
@@ -309,17 +309,19 @@ class DmRoleAction(Action):
         role = guild.get_role(int(role_part))
         if role is None:
             raise ActionError("That role no longer exists.")
-        members = list(role.members)
-        if len(members) > MAX_ROLE_DM_MEMBERS:
-            raise ActionError(
-                f"That role has too many members ({len(members)}); "
-                f"the limit is {MAX_ROLE_DM_MEMBERS}."
-            )
         targets = [
             member
-            for member in members
+            for member in role.members
             if member.id != message.author.id and not getattr(member, "bot", False)
         ]
+        if len(targets) > MAX_ROLE_DM_MEMBERS:
+            raise ActionError(
+                f"That role has too many recipients ({len(targets)}); "
+                f"the limit is {MAX_ROLE_DM_MEMBERS}."
+            )
+        if not targets:
+            await _send(message, "No one to message in that role.")
+            return
         await _send_bulk_dm(message, targets, text)
 
 

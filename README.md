@@ -69,7 +69,7 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `embed` | `embed <title> \| <description>` | Title is optional; description required; title max 256 chars. |
 | `dm` | `dm <text>` | DMs the invoking user. Replies with a hint if DMs are closed. |
 | `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. Targets are validated at creation (mentions or numeric IDs); an account the bot already knows to be a bot (cached as a server member or user) is rejected at creation. At run time bots and the invoker are skipped; IDs that are not members of the server and closed DMs count as failed. Commands only. |
-| `dmrole` | `dmrole <@role \| name \| id> \| <text>` | DMs every member with the role. Server-only, max 50 members; skips the invoker and bots; closed DMs count as failed. Commands only. |
+| `dmrole` | `dmrole <@role \| name \| id> \| <text>` | DMs eligible members with the role. Server-only, max 50 recipients (bots and the invoker are not counted); closed DMs count as failed. With zero recipients, replies `No one to message in that role.` Commands only. |
 | `react` | `react <emoji> [emoji ...]` | 1–5 emojis; validated at creation time. |
 | `random` | `random <option 1> \| <option 2> \| ...` | At least 2 options. |
 | `role` | `role <@role \| name \| id>` | Toggles a role on the invoking user. Server-only. |
