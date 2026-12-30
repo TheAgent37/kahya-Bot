@@ -2,6 +2,7 @@ import platform
 from datetime import datetime, timezone
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from checks import admin_only
@@ -46,12 +47,12 @@ class Utils(commands.Cog, description="Built-in utility commands."):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    @commands.command()
+    @commands.hybrid_command()
     async def ping(self, ctx: commands.Context) -> None:
         """Show websocket latency."""
         await ctx.send(f"Pong! {round(self.bot.latency * 1000)} ms")
 
-    @commands.command()
+    @commands.hybrid_command()
     async def botinfo(self, ctx: commands.Context) -> None:
         """Show uptime and memory usage."""
         uptime = datetime.now(timezone.utc) - self.bot.start_time
@@ -64,12 +65,17 @@ class Utils(commands.Cog, description="Built-in utility commands."):
         embed.add_field(name="discord.py", value=discord.__version__)
         await ctx.send(embed=embed)
 
-    @commands.command()
+    @commands.hybrid_command()
+    @app_commands.guild_only()
     @admin_only(guild_only=True, bot_permissions=("manage_messages", "read_message_history"))
     async def clear(self, ctx: commands.Context, amount: commands.Range[int, 1, 100]) -> None:
         """Delete the last <amount> messages (1-100). Admin only."""
-        deleted = await ctx.channel.purge(limit=amount + 1)  # +1 for the invoking message
-        await ctx.send(f"Deleted {max(len(deleted) - 1, 0)} messages.", delete_after=5)
+        invocation_messages = 1 if ctx.interaction is None else 0
+        deleted = await ctx.channel.purge(limit=amount + invocation_messages)
+        await ctx.send(
+            f"Deleted {max(len(deleted) - invocation_messages, 0)} messages.",
+            delete_after=5 if invocation_messages else None,
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

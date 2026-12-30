@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timezone
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
@@ -23,6 +24,35 @@ EXTENSIONS = ("cogs.admin", "cogs.dynamic", "cogs.triggers", "cogs.utils")
 
 PREFIX = os.getenv("BOT_PREFIX", "").strip() or "!"
 DEFAULT_LOG_RETENTION_DAYS = 30
+
+
+@commands.hybrid_command(name="sync", usage="[guild|clear]", ignore_extra=False)
+@app_commands.describe(mode="Publish or clear commands in this server (omit for global sync)")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="guild", value="guild"),
+    app_commands.Choice(name="clear", value="clear"),
+])
+@commands.is_owner()
+async def sync_command(ctx: commands.Context, mode: str | None = None) -> None:
+    """Publish slash commands globally or publish/clear them in this server (owner only)."""
+    guild = None
+    if mode is not None:
+        mode = mode.lower()
+        if mode not in ("guild", "clear"):
+            raise commands.BadArgument()
+        if ctx.guild is None:
+            raise commands.NoPrivateMessage()
+        guild = ctx.guild
+
+    clear = mode == "clear" or ctx.bot.command_mode == "prefix"
+    count = await ctx.bot.sync_application_commands(guild=guild, clear=clear)
+    if clear:
+        scope = "this server's" if guild is not None else "global"
+        await ctx.send(f"Cleared {scope} slash commands ({count} remaining).")
+    elif guild is not None:
+        await ctx.send(f"Synced {count} slash commands to this server.")
+    else:
+        await ctx.send(f"Synced {count} slash commands globally.")
 
 
 def _owner_ids() -> set[int]:
@@ -52,17 +82,33 @@ USER_ERRORS = (
 )
 
 
+class KahyaContext(commands.Context):
+    async def send(self, content: str | None = None, **kwargs):
+        if self.interaction is not None:
+            # Context.send otherwise falls back to a regular channel message on expiry.
+            if self.interaction.is_expired():
+                return
+            kwargs["ephemeral"] = True
+            kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+        return await super().send(content, **kwargs)
+
+
 class Bot(commands.Bot):
     db: Database
 
     def __init__(self) -> None:
+        self.command_mode = os.getenv("COMMAND_MODE", "both").strip().lower() or "both"
+        if self.command_mode not in ("both", "slash", "prefix"):
+            raise ValueError("COMMAND_MODE must be one of: both, slash, prefix")
+
+        prefix_enabled = self.command_mode != "slash"
         intents = discord.Intents.default()
         intents.message_content = True
         # Needed so role.members is populated for the dmrole action.
         intents.members = True
         super().__init__(
-            command_prefix=PREFIX,
-            help_command=KahyaHelp(),
+            command_prefix=PREFIX if prefix_enabled else (),
+            help_command=KahyaHelp() if prefix_enabled else None,
             owner_ids=_owner_ids(),
             intents=intents,
             proxy=os.getenv("DISCORD_PROXY") or None,
@@ -70,6 +116,19 @@ class Bot(commands.Bot):
         )
         self.start_time = datetime.now(timezone.utc)
         self.log_retention_days = _log_retention_days()
+        self.tree.on_error = self.on_app_command_error
+        self._sync_lock = asyncio.Lock()
+        self.add_command(sync_command.copy())
+
+    async def get_context(self, origin, /, *, cls=KahyaContext) -> commands.Context:
+        ctx = await super().get_context(origin, cls=cls)
+        # Hybrid commands dispatch on_command (which writes to the DB) before their checks.
+        if ctx.interaction is not None and not ctx.interaction.response.is_done():
+            try:
+                await ctx.defer(ephemeral=True)
+            except discord.HTTPException as exc:
+                raise app_commands.CommandInvokeError(ctx.interaction.command, exc) from exc
+        return ctx
 
     async def setup_hook(self) -> None:
         self.db = await create_database()
@@ -77,8 +136,45 @@ class Bot(commands.Bot):
         for ext in EXTENSIONS:
             await self.load_extension(ext)
             logger.info("Loaded extension %s", ext)
+        if self.command_mode == "prefix":
+            self.tree.clear_commands(guild=None)
+        else:
+            await self._sync_on_start()
         if not self._purge_logs_loop.is_running():
             self._purge_logs_loop.start()
+
+    async def _sync_on_start(self) -> None:
+        dev_guild = os.getenv("DEV_GUILD_ID", "").strip()
+        guild = None
+        if dev_guild:
+            try:
+                guild_id = int(dev_guild)
+                if not 0 < guild_id < 2**64:
+                    raise ValueError
+            except ValueError:
+                logger.warning("Invalid DEV_GUILD_ID; skipped startup slash command sync")
+                return
+            guild = discord.Object(id=guild_id)
+        elif os.getenv("SYNC_ON_START", "false").strip().lower() != "true":
+            return
+
+        try:
+            await self.sync_application_commands(guild=guild)
+        except (discord.HTTPException, app_commands.AppCommandError):
+            logger.exception("Could not sync slash commands on startup")
+
+    async def sync_application_commands(
+        self, *, guild: discord.abc.Snowflake | None = None, clear: bool = False,
+    ) -> int:
+        async with self._sync_lock:
+            if clear:
+                self.tree.clear_commands(guild=guild)
+            elif guild is not None:
+                self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+        destination = f"to guild {guild.id}" if guild is not None else "globally"
+        logger.info("Synced %d slash commands %s", len(synced), destination)
+        return len(synced)
 
     async def close(self) -> None:
         if self._purge_logs_loop.is_running():
@@ -118,22 +214,51 @@ class Bot(commands.Bot):
         await self.write_log("INFO", ctx.command.qualified_name, ctx.author.id)
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
-        if isinstance(error, commands.CommandNotFound) or ctx.command is None:
+        if ctx.command is None:
             return
-        if isinstance(error, OutOfScope):  # wrong server/channel: behave as if it doesn't exist
-            return
-        if isinstance(error, NotAuthorized):  # unauthorized users are ignored silently
-            await self.write_log("WARNING", ctx.command.qualified_name, ctx.author.id)
+        await self._handle_command_error(
+            error, ctx.command.qualified_name, ctx.author.id, ctx=ctx, interaction=ctx.interaction,
+        )
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError,
+    ) -> None:
+        command = interaction.command
+        name = command.qualified_name if command is not None else (interaction.data or {}).get("name")
+        await self._handle_command_error(error, name, interaction.user.id, interaction=interaction)
+
+    async def _handle_command_error(
+        self, error: Exception, name: str | None, user_id: int, *,
+        ctx: commands.Context | None = None, interaction: discord.Interaction | None = None,
+    ) -> None:
+        while isinstance(error, (commands.HybridCommandError, app_commands.CommandInvokeError)):
+            error = error.original
+        unknown = isinstance(error, (commands.CommandNotFound, app_commands.CommandNotFound, OutOfScope))
+        if interaction is None and unknown:
             return
 
-        original = getattr(error, "original", error)
-        name = ctx.command.qualified_name
-        is_user_error = isinstance(error, USER_ERRORS)
-        await self.write_log("WARNING" if is_user_error else "ERROR", name, ctx.author.id)
+        is_user_error = unknown or isinstance(
+            error, (*USER_ERRORS, app_commands.CheckFailure, app_commands.TransformerError),
+        )
+        level = "WARNING" if is_user_error else "ERROR"
+        if interaction is None:
+            await self.write_log(level, name, user_id)
+            if isinstance(error, NotAuthorized):
+                return
 
-        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument,
-                              commands.BadUnionArgument, commands.TooManyArguments)):
-            msg = f"Usage: `{ctx.prefix}{name} {ctx.command.signature}`".replace("  ", " ")
+        if unknown:
+            msg = "Unknown command."
+        elif isinstance(error, NotAuthorized):
+            msg = "You can't use this command."
+        elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument,
+                                commands.BadUnionArgument, commands.TooManyArguments,
+                                app_commands.TransformerError)):
+            if interaction is not None:
+                parameters = getattr(interaction.command, "parameters", ())
+                options = " ".join(f"{p.display_name}:<{p.name}>" for p in parameters if p.required)
+                msg = f"Usage: `/{name} {options}`" if options else f"Usage: `/{name}`"
+            else:
+                msg = f"Usage: `{ctx.prefix}{name} {ctx.command.signature}`".replace("  ", " ")
         elif isinstance(error, commands.NotOwner):
             msg = "Only the bot owner can use this command."
         elif isinstance(error, commands.MissingAnyRole):
@@ -149,13 +274,22 @@ class Bot(commands.Bot):
         elif is_user_error:
             msg = "You can't use this command here."
         else:
-            logger.error("Unhandled error in !%s", name, exc_info=original)
+            prefix = "/" if interaction is not None else "!"
+            logger.error("Unhandled error in %s%s", prefix, name, exc_info=getattr(error, "original", error))
             msg = "Something went wrong while running that command."
 
+        mentions = discord.AllowedMentions.none()
         try:
-            await ctx.send(msg, allowed_mentions=discord.AllowedMentions.none())
+            if interaction is None:
+                await ctx.send(msg, allowed_mentions=mentions)
+            else:
+                send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+                await send(msg, ephemeral=True, allowed_mentions=mentions)
         except discord.HTTPException:
             pass
+        finally:
+            if interaction is not None:
+                await self.write_log(level, name, user_id)
 
 
 async def main() -> None:

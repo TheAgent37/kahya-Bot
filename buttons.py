@@ -26,7 +26,7 @@ class InteractionChannel:
 
 
 class InteractionMessage:
-    """Minimal message-like object for running an action from a button press."""
+    """Minimal message-like object for running a custom action from an interaction."""
 
     def __init__(self, interaction, name=None) -> None:
         self.author = interaction.user
