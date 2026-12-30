@@ -172,7 +172,7 @@ Required:
 
 Database (depends on `DB_TYPE`):
 - `DB_TYPE`: `postgres` (code default), `sqlite`, or `mysql` (the base compose file defaults to `sqlite`)
-- PostgreSQL: `DB_HOST`, `DB_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_POOL_MAX`
+- PostgreSQL: `DB_HOST` (required; container name on `DB_NETWORK` in Docker), `DB_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_POOL_MAX`
 - MySQL: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`, `MYSQL_POOL_MAX`
 - SQLite: `SQLITE_PATH` (defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db`; environment overrides `.env`)
 

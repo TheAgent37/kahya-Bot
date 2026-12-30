@@ -165,8 +165,15 @@ class PostgresDatabase:
     async def connect(cls) -> "PostgresDatabase":
         import asyncio
 
+        host = os.getenv("DB_HOST", "").strip()
+        if not host:
+            raise RuntimeError(
+                "DB_HOST is required when DB_TYPE=postgres "
+                "(the name of your PostgreSQL container on DB_NETWORK)."
+            )
+
         kwargs = dict(
-            host=os.getenv("DB_HOST", "db"),
+            host=host,
             port=int(os.getenv("DB_PORT", "5432")),
             user=os.getenv("POSTGRES_USER", "botuser"),
             password=os.getenv("POSTGRES_PASSWORD"),

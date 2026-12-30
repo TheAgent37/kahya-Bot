@@ -7,7 +7,7 @@ It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not 
 import asyncio, os, pathlib, sys, time, traceback
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 OWNER, ADMIN, USER, MODU, STRANGER = (900000000000000000 + i for i in (1, 2, 3, 4, 5))
 G_A, G_B = 111111111111111111, 222222222222222222
@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import discord
 from discord.ext import commands
 import bot as botmod
+import db as dbmod
 
 OUT = []          # everything the bot "sent": (channel_id, content, kwargs)
 RESULTS = []
@@ -199,7 +200,75 @@ async def chat(bot, content, author, channel):
     await asyncio.sleep(0.08)
     return [(c if c is not None else kw.get("embed")) for _, c, kw in OUT[o0:]], bot.db.logs[l0:]
 
+
+async def check_database_hosts():
+    missing_host_error = (
+        "DB_HOST is required when DB_TYPE=postgres "
+        "(the name of your PostgreSQL container on DB_NETWORK)."
+    )
+    for host, label in ((None, "unset"), ("", "empty"), ("   ", "whitespace-only")):
+        with (
+            patch.dict(os.environ, DB_TYPE="postgres", clear=True),
+            patch.object(dbmod.asyncpg, "create_pool", AsyncMock(side_effect=ConnectionRefusedError)) as create_pool,
+            patch.object(asyncio, "sleep", AsyncMock()) as sleep,
+        ):
+            if host is not None:
+                os.environ["DB_HOST"] = host
+            error = None
+            try:
+                await dbmod.create_database()
+            except RuntimeError as exc:
+                error = str(exc)
+            check(
+                f"postgres rejects {label} DB_HOST before connecting or sleeping",
+                error == missing_host_error and create_pool.call_count == 0 and sleep.call_count == 0,
+                (error, create_pool.call_count, sleep.call_count),
+            )
+
+    with (
+        patch.dict(os.environ, DB_TYPE="postgres", DB_HOST="  postgres-server  ", clear=True),
+        patch.object(dbmod.asyncpg, "create_pool", AsyncMock()) as create_pool,
+    ):
+        database = await dbmod.create_database()
+        check(
+            "postgres connects with the stripped DB_HOST",
+            database.name == "postgres" and create_pool.await_count == 1
+            and create_pool.call_args.kwargs["host"] == "postgres-server",
+        )
+        await database.close()
+
+    with (
+        patch.dict(os.environ, DB_TYPE="sqlite", SQLITE_PATH=":memory:", clear=True),
+        patch.object(dbmod.os, "getenv", wraps=os.getenv) as getenv,
+    ):
+        database = await dbmod.create_database()
+        try:
+            check(
+                "sqlite connects without reading DB_HOST",
+                database.name == "sqlite" and await database.fetchval("SELECT 1") == 1
+                and all(call.args[0] != "DB_HOST" for call in getenv.call_args_list),
+            )
+        finally:
+            await database.close()
+
+    pool = NS(close=MagicMock(), wait_closed=AsyncMock())
+    with (
+        patch.dict(os.environ, DB_TYPE="mysql", MYSQL_HOST="mysql-server", clear=True),
+        patch.object(dbmod.aiomysql, "create_pool", AsyncMock(return_value=pool)) as create_pool,
+        patch.object(dbmod.os, "getenv", wraps=os.getenv) as getenv,
+    ):
+        database = await dbmod.create_database()
+        check(
+            "mysql connects with MYSQL_HOST without reading DB_HOST",
+            database.name == "mysql" and create_pool.await_count == 1
+            and create_pool.call_args.kwargs["host"] == "mysql-server"
+            and all(call.args[0] != "DB_HOST" for call in getenv.call_args_list),
+        )
+        await database.close()
+
+
 async def main():
+    await check_database_hosts()
     bot = await make_bot()
     gA, gB = FakeGuild(G_A, "Alpha"), FakeGuild(G_B, "Beta")
     a1, a2, thread = FakeChannel(CH_A1, gA, category_id=CAT_A), FakeChannel(CH_A2, gA), FakeChannel(THREAD_A1, gA, parent_id=CH_A1, category_id=CAT_A)
@@ -776,6 +845,11 @@ async def main():
         "postgres and mysql overlays join dbnet",
         all("dbnet" in c and "DB_NETWORK" in c for c in (pg_compose, my_compose)),
         (pg_compose, my_compose),
+    )
+    check(
+        "postgres overlay requires DB_HOST",
+        "DB_HOST: ${DB_HOST:?set DB_HOST in .env}" in pg_compose,
+        pg_compose,
     )
 
     fails = [n for n, ok in RESULTS if not ok]
