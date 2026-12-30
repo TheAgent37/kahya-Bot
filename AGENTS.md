@@ -12,6 +12,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ├── schema.sql              # Database schema definitions  
 ├── actions.py              # Action types for commands/triggers
 ├── buttons.py              # Persistent embed-button item and interaction adapter
+├── help.py                 # Embed-based help command and category dropdown
 ├── checks.py               # Authorization and access control
 ├── errors.py               # Custom exceptions
 ├── scope.py                # Scope and restriction handling
@@ -36,6 +37,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 - Initializes with Discord intents (`message_content` and `members` enabled; `members` is needed for `dmrole`)
 - Manages the database backend selected by `DB_TYPE` (PostgreSQL, MySQL, or SQLite)
 - Sets up extensions/cogs on start
+- Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; uncategorised commands are grouped under "Custom Commands"
 - Handles logging for commands and errors
 - Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
 - Implements graceful shutdown
@@ -53,7 +55,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)
    - Includes cooldown system to prevent spam
-4. **Utils Cog**: `!ping`, `!botinfo`, `!clear` (discord.py's default `!help` lists built-in and custom commands)
+4. **Utils Cog**: `!ping`, `!botinfo`, `!clear`
 
 ## Database Schema (schema.sql)
 
