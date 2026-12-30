@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from actions import (
@@ -21,9 +22,9 @@ from scope import (
     channel_allowed,
     clip_lines,
     describe_scope,
-    extract_flags,
     matches_filter,
     parse_filter,
+    scope_from_args,
 )
 
 logger = logging.getLogger("bot.dynamic")
@@ -244,7 +245,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             self._scopes.pop(name, None)
 
     # --------------------------------------------------------------- commands
-    @commands.group(name="command", invoke_without_command=True)
+    @commands.hybrid_group(name="command")
     async def command_group(self, ctx: commands.Context) -> None:
         """Manage custom commands."""
         p = ctx.clean_prefix
@@ -254,9 +255,18 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             f"`{p}command actions`"
         )
 
-    @command_group.command(name="add")
+    @command_group.command(name="add", usage="<name> <action> <args>", description="Add or update a custom command.")
+    @app_commands.guild_only()
+    @app_commands.describe(args="Arguments for the selected action", role="Required role",
+                           channel="Allowed channel", server_only="Restrict this command to this server")
+    @app_commands.choices(action=[app_commands.Choice(name=name, value=name) for name in ACTIONS])
     @admin_only(guild_only=True)
-    async def add(self, ctx: commands.Context, name: str, action: str, *, args: str) -> None:
+    async def add(
+        self, ctx: commands.Context, name: str, action: str, *, args: str,
+        role: Optional[discord.Role] = None,
+        channel: Optional[discord.abc.GuildChannel] = None,
+        server_only: bool = False,
+    ) -> None:
         """Add or update: command add <name> <action> [--role ..] [--channel ..] [--server] <args>"""
         name = name.lower().lstrip("!")
         action_obj = ACTIONS.get(action.lower())
@@ -269,7 +279,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             await ctx.send("Names must be 1-32 characters: letters, digits, `_` or `-`.")
             return
         if not self._is_free(name):
-            await ctx.send(f"`{ctx.clean_prefix}{name}` conflicts with a built-in command.")
+            await ctx.send(f"`{self._display_name(ctx, name)}` conflicts with a built-in command.")
             return
         is_owner = await ctx.bot.is_owner(ctx.author)
         existing = await self.bot.db.fetchrow(
@@ -279,7 +289,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             await ctx.send("That name is already used by another server.")
             return
         try:
-            scope, args = await extract_flags(ctx, args)
+            scope, args = await scope_from_args(ctx, args, role, channel, server_only)
             payload = await action_obj.parse(ctx, args)
         except ActionError as exc:
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
@@ -310,9 +320,10 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         )
         self._register(name, guild_id, scope.role_ids, scope.channel_ids)
         extra = f", {scope.summary()}" if scope.summary() else ""
-        await ctx.send(f"Command `{ctx.clean_prefix}{name}` saved ({action_obj.name}{extra}).")
+        await ctx.send(f"Command `{self._display_name(ctx, name)}` saved ({action_obj.name}{extra}).")
 
     @command_group.command(name="remove")
+    @app_commands.guild_only()
     @admin_only(guild_only=True)
     async def remove(self, ctx: commands.Context, name: str) -> None:
         """Remove a custom command."""
@@ -339,10 +350,14 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                     )
                     return
         if result == 0:
-            await ctx.send(f"No custom command named `{ctx.clean_prefix}{name}`.")
+            await ctx.send(f"No custom command named `{self._display_name(ctx, name)}`.")
             return
         self._unregister(name)
-        await ctx.send(f"Command `{ctx.clean_prefix}{name}` removed.")
+        await ctx.send(f"Command `{self._display_name(ctx, name)}` removed.")
+
+    @staticmethod
+    def _display_name(ctx: commands.Context, name: str) -> str:
+        return name if ctx.interaction is not None else f"{ctx.clean_prefix}{name}"
 
     @command_group.command(name="list")
     async def list_(self, ctx: commands.Context, target: Optional[str] = None) -> None:
@@ -358,7 +373,6 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             "FROM dynamic_commands ORDER BY name"
         )
         admin = await is_admin(ctx)
-        p = ctx.clean_prefix
         lines = []
         for r in rows:
             gid = r["guild_id"]
@@ -371,7 +385,8 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 continue
             scope_txt = describe_scope(gid, r["required_roles"], r["channel_ids"])
             lines.append(
-                f"`{p}{r['name']}` ({r['action_type']})" + (f" - {scope_txt}" if scope_txt else "")
+                f"`{self._display_name(ctx, r['name'])}` ({r['action_type']})"
+                + (f" - {scope_txt}" if scope_txt else "")
             )
         if not lines:
             await ctx.send("No custom commands found.")
@@ -381,7 +396,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
     @command_group.command(name="actions")
     async def show_actions(self, ctx: commands.Context) -> None:
         """Show the available action types."""
-        await ctx.send(describe_actions(), allowed_mentions=NO_MENTIONS)
+        await ctx.send(describe_actions(slash=ctx.interaction is not None), allowed_mentions=NO_MENTIONS)
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -52,6 +52,17 @@ USER_ERRORS = (
 )
 
 
+class KahyaContext(commands.Context):
+    async def send(self, content: str | None = None, **kwargs):
+        if self.interaction is not None:
+            # Context.send otherwise falls back to a regular channel message on expiry.
+            if self.interaction.is_expired():
+                return
+            kwargs["ephemeral"] = True
+            kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+        return await super().send(content, **kwargs)
+
+
 class Bot(commands.Bot):
     db: Database
 
@@ -69,6 +80,13 @@ class Bot(commands.Bot):
         )
         self.start_time = datetime.now(timezone.utc)
         self.log_retention_days = _log_retention_days()
+
+    async def get_context(self, origin, /, *, cls=KahyaContext) -> commands.Context:
+        ctx = await super().get_context(origin, cls=cls)
+        # Hybrid commands dispatch on_command (which writes to the DB) before their checks.
+        if ctx.interaction is not None and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+        return ctx
 
     async def setup_hook(self) -> None:
         self.db = await create_database()

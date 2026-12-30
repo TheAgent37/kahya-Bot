@@ -24,7 +24,7 @@ class Admin(commands.Cog, description="Manage bot admins."):
         return user.id in self._admin_ids or await self.bot.is_owner(user)
 
     # --------------------------------------------------------------- commands
-    @commands.group(name="admin", invoke_without_command=True)
+    @commands.hybrid_group(name="admin")
     @admin_only()
     async def admin_group(self, ctx: commands.Context) -> None:
         """Manage bot admins."""

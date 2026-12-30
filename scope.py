@@ -2,6 +2,7 @@
 import re
 from dataclasses import dataclass, field
 
+import discord
 from discord.ext import commands
 
 from actions import ActionError
@@ -71,6 +72,23 @@ async def extract_flags(ctx: commands.Context, text: str) -> tuple[Scope, str]:
     if scope.guild_bound and ctx.guild is None:
         raise ActionError("Restrictions only work in a server.")
     return scope, text
+
+
+async def scope_from_args(
+    ctx: commands.Context,
+    text: str,
+    role: discord.Role | None,
+    channel: discord.abc.GuildChannel | None,
+    server_only: bool,
+) -> tuple[Scope, str]:
+    """Use resolved Discord options for slash commands and raw flags for prefix commands."""
+    if ctx.interaction is None:
+        return await extract_flags(ctx, text)
+    return Scope(
+        role_ids=[role.id] if role is not None else [],
+        channel_ids=[channel.id] if channel is not None else [],
+        server=server_only,
+    ), text
 
 
 def channel_allowed(channel, channel_ids) -> bool:
