@@ -468,6 +468,20 @@ async def test_giverole(bot, gA, a1, users):
     check("role action still toggles", added and removed, (added, removed, OUT[-1]))
 
 
+async def test_dm_action_disables_mentions(bot, gA, a1, users):
+    action = actions_mod.ACTIONS["dm"]
+    member = FakeMember(_id(46))
+    reset_timers(bot)
+    await action.run(FakeMessage("x", member, a1), "hello <@&123>")
+    check(
+        "dm action sends with mentions disabled",
+        len(member.dms) == 1
+        and member.dms[0][0] == "hello <@&123>"
+        and no_mentions(member.dms[0][1]),
+        member.dms,
+    )
+
+
 async def test_embedbutton_parse_and_run(bot, gA, gB, a1, users):
     action = actions_mod.ACTIONS.get("embedbutton")
     check("embedbutton action registered", action is not None)
@@ -1409,6 +1423,7 @@ async def main():
             users["mod"].roles = [gA.get_role(R_MOD)]
 
             await test_giverole(bot, gA, a1, users)
+            await test_dm_action_disables_mentions(bot, gA, a1, users)
             await test_embedbutton_parse_and_run(bot, gA, gB, a1, users)
             await test_clicks(bot, gA, gB, a1, a2, thread, b1, users)
             await test_button_scope_uses_db_row(bot, gA, gB, a1, a2, b1, users)
