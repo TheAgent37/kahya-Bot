@@ -5,6 +5,8 @@ Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
 It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
 """
 import asyncio, os, pathlib, sys, time, traceback
+import shutil
+import subprocess
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -216,11 +218,12 @@ async def check_database_hosts():
                 os.environ["DB_HOST"] = host
             error = None
             try:
-                await dbmod.create_database()
+                async with botmod.Bot() as startup_bot:
+                    await startup_bot.setup_hook()
             except RuntimeError as exc:
                 error = str(exc)
             check(
-                f"postgres rejects {label} DB_HOST before connecting or sleeping",
+                f"postgres startup rejects {label} DB_HOST before connecting or sleeping",
                 error == missing_host_error and create_pool.call_count == 0 and sleep.call_count == 0,
                 (error, create_pool.call_count, sleep.call_count),
             )
@@ -265,6 +268,51 @@ async def check_database_hosts():
             and all(call.args[0] != "DB_HOST" for call in getenv.call_args_list),
         )
         await database.close()
+
+
+def check_compose_config(root, pg_compose):
+    docker = shutil.which("docker")
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
+    options = dict(cwd=root, capture_output=True, text=True, timeout=10)
+    if not docker or subprocess.run(
+        [docker, "compose", "version"], env=env, **options
+    ).returncode != 0:
+        print("SKIP compose config checks (docker compose not available)")
+        check(
+            "postgres overlay declares DB_HOST as required",
+            "DB_HOST: ${DB_HOST:?set DB_HOST in .env}" in pg_compose,
+            pg_compose,
+        )
+        return
+
+    def config(overlay=None, **variables):
+        # Isolate interpolation and skip the service's optional .env file.
+        command = [docker, "compose", "--env-file", os.devnull, "-f", "docker-compose.yml"]
+        if overlay:
+            command += ["-f", f"docker-compose.{overlay}.yml"]
+        return subprocess.run(
+            command + ["config", "--no-env-resolution"], env={**env, **variables}, **options
+        )
+
+    postgres_env = {"DB_TYPE": "postgres", "DB_NETWORK": "kahya-test-network"}
+    for label, host_env in (("unset", {}), ("empty", {"DB_HOST": ""})):
+        result = config("postgres", **postgres_env, **host_env)
+        check(
+            f"postgres overlay rejects {label} DB_HOST",
+            result.returncode != 0 and "set DB_HOST in .env" in result.stderr,
+            (result.returncode, result.stderr),
+        )
+
+    result = config("postgres", **postgres_env, DB_HOST="my-postgres")
+    check(
+        "postgres overlay renders the configured DB_HOST",
+        result.returncode == 0 and "my-postgres" in result.stdout,
+        (result.returncode, result.stderr),
+    )
+    result = config()
+    check("sqlite base config works without DB_HOST or DB_NETWORK", result.returncode == 0, result.stderr)
+    result = config("mysql", DB_TYPE="mysql", DB_NETWORK="kahya-test-network")
+    check("mysql overlay config works without DB_HOST", result.returncode == 0, result.stderr)
 
 
 async def main():
@@ -846,11 +894,7 @@ async def main():
         all("dbnet" in c and "DB_NETWORK" in c for c in (pg_compose, my_compose)),
         (pg_compose, my_compose),
     )
-    check(
-        "postgres overlay requires DB_HOST",
-        "DB_HOST: ${DB_HOST:?set DB_HOST in .env}" in pg_compose,
-        pg_compose,
-    )
+    check_compose_config(root, pg_compose)
 
     fails = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
