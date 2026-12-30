@@ -8,7 +8,7 @@ from checks import admin_only
 logger = logging.getLogger("bot.admin")
 
 
-class Admin(commands.Cog):
+class Admin(commands.Cog, description="Manage bot admins."):
     """Maintains the list of bot admins used by the admin_only() check."""
 
     def __init__(self, bot: commands.Bot) -> None:

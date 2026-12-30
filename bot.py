@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from db import Database, create_database
 from errors import NotAuthorized, OutOfScope
+from help import KahyaHelp
 
 load_dotenv()
 
@@ -61,6 +62,7 @@ class Bot(commands.Bot):
         intents.members = True
         super().__init__(
             command_prefix=PREFIX,
+            help_command=KahyaHelp(),
             owner_ids=_owner_ids(),
             intents=intents,
             proxy=os.getenv("DISCORD_PROXY") or None,

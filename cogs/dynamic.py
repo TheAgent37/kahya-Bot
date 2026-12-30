@@ -54,7 +54,7 @@ def _check_scope(scope, guild, channel, member) -> None:
             raise commands.MissingAnyRole(sorted(scope.role_ids))
 
 
-class Dynamic(commands.Cog):
+class Dynamic(commands.Cog, description="Manage custom commands created at runtime."):
     """Database-backed commands registered at runtime."""
 
     def __init__(self, bot: commands.Bot) -> None:
@@ -81,6 +81,12 @@ class Dynamic(commands.Cog):
             self._unregister(name)
 
     # ---------------------------------------------------------------- helpers
+    def describe_command_scope(self, name: str) -> str:
+        scope = self._scopes.get(name)
+        if scope is None:
+            return ""
+        return describe_scope(scope.guild_id, scope.role_ids, scope.channel_ids)
+
     def _is_free(self, name: str) -> bool:
         return name in self._registered or self.bot.get_command(name) is None
 

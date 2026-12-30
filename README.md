@@ -20,6 +20,7 @@ bot.py            Entry point: bot class, extension loading, logging, error hand
 db.py             Database layer: PostgreSQL, MySQL, and SQLite backends behind one async interface
 actions.py        Action types: parse arguments at creation time, execute against a message later
 buttons.py        Persistent embed-button item and interaction adapter for running actions on click
+help.py           Embed-based !help command and category dropdown
 scope.py          --role / --channel / --server flag parsing and list-filter helpers
 checks.py         admin_only() authorization / permission check
 errors.py         NotAuthorized and OutOfScope exceptions
@@ -30,13 +31,14 @@ cogs/
   admin.py        !admin add/remove/list — manages bot admins
   dynamic.py      !command add/remove/list/actions — runtime custom commands and button clicks
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
-  utils.py        !ping, !botinfo, !clear (discord.py's default !help is also available)
+  utils.py        !ping, !botinfo, !clear
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
   test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
   test_mysql.py      MySQL backend tests with a fake aiomysql driver
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
   test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
+  test_help.py       embed-based help command and category dropdown tests
 ```
 
 At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres` by default, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The PostgreSQL and MySQL backends retry the connection 10 times, 3 seconds apart. Each cog restores its state from the database:
@@ -125,7 +127,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | Command | Access | Description |
 |---|---|---|
 | `!ping` | everyone | Show websocket latency. |
-| `!help` | everyone | List available built-in and custom commands (respects permissions and scope). |
+| `!help` | everyone | Show an embed-based command overview with a category menu; falls back to plain text when Embed Links is unavailable (respects permissions and scope). |
 | `!botinfo` | everyone | Uptime, memory, latency, server count, Python and discord.py versions. |
 | `!clear <amount>` | admin, server-only | Delete the last 1–100 messages. Bot needs Manage Messages and Read Message History. |
 | `!admin add <user>` | owner only | Grant a user bot admin access (mention or ID; bots rejected). |

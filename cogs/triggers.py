@@ -75,7 +75,7 @@ class Trigger:
         return pat in text
 
 
-class Triggers(commands.Cog):
+class Triggers(commands.Cog, description="Manage automatic message triggers."):
     """Auto-responses fired by message content (no prefix needed).
 
     Triggers always belong to the server they were added in.
