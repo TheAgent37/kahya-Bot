@@ -193,6 +193,11 @@ class KahyaHelp(commands.HelpCommand):
     def _command_entry(self, command: commands.Command) -> str:
         usage = self._usage(command)
         summary = _command_summary(command)
+        if not summary and command.extras.get("dynamic"):
+            dynamic_cog = self.context.bot.get_cog("Dynamic")
+            describe = getattr(dynamic_cog, "describe_command_scope", None)
+            if describe is not None:
+                summary = describe(command.name) or ""
         if summary:
             return f"**`{usage}`**\n{_clip(summary, 500)}"
         return f"**`{usage}`**"

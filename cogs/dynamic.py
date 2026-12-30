@@ -81,6 +81,12 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             self._unregister(name)
 
     # ---------------------------------------------------------------- helpers
+    def describe_command_scope(self, name: str) -> str:
+        scope = self._scopes.get(name)
+        if scope is None:
+            return ""
+        return describe_scope(scope.guild_id, scope.role_ids, scope.channel_ids)
+
     def _is_free(self, name: str) -> bool:
         return name in self._registered or self.bot.get_command(name) is None
 

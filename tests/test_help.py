@@ -18,6 +18,7 @@ import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 
 import help as help_module  # noqa: E402
+from cogs.dynamic import CommandScope, Dynamic as DynamicCog  # noqa: E402
 from help import (  # noqa: E402
     CUSTOM_COMMANDS_NAME,
     EMBED_COLOUR,
@@ -159,6 +160,13 @@ class Tools(commands.Cog, description="Manage tools."):
         """Remove a tool."""
 
 
+class Dynamic(commands.Cog):
+    def describe_command_scope(self, name):
+        if name == "selam":
+            return "server 1; roles 123"
+        return ""
+
+
 class Secrets(commands.Cog, description="Admin-only commands."):
     @commands.group(name="secret", invoke_without_command=True)
     @commands.check(lambda ctx: ctx.author.id == OWNER)
@@ -197,6 +205,7 @@ async def make_bot():
     await bot.add_cog(Utils())
     await bot.add_cog(Tools())
     await bot.add_cog(Secrets())
+    await bot.add_cog(Dynamic())
     bot.add_command(make_command("selam", help_text="Hidden dynamic summary."))
     bot.add_command(
         make_command(
@@ -366,6 +375,32 @@ async def main():
         and "Arbitrary dynamic help that must stay hidden."
         not in custom_embed.description,
         custom_embed.description,
+    )
+    check(
+        "custom commands page shows the dynamic command scope summary",
+        "**`?selam`**\nserver 1; roles 123" in custom_embed.description
+        and "**`?mystery`**" in custom_embed.description.split("\n\n"),
+        custom_embed.description,
+    )
+
+    helper_no_dynamic = bot.help_command.copy()
+    helper_no_dynamic.context = NS(
+        bot=NS(get_cog=lambda name: None), clean_prefix="?"
+    )
+    check(
+        "custom command scope lookup is guarded when Dynamic cog is absent",
+        helper_no_dynamic._command_entry(bot.get_command("selam"))
+        == "**`?selam`**",
+        helper_no_dynamic._command_entry(bot.get_command("selam")),
+    )
+    real_dynamic = DynamicCog(NS())
+    real_dynamic._scopes["scoped"] = CommandScope(7, {8}, {9})
+    check(
+        "Dynamic cog exposes command scopes through public helper",
+        real_dynamic.describe_command_scope("scoped")
+        == "server 7; channels 9; roles 8"
+        and real_dynamic.describe_command_scope("missing") == "",
+        real_dynamic.describe_command_scope("scoped"),
     )
 
     out_other = await invoke(bot, channel, user, "?help Other Commands")
