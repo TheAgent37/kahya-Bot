@@ -713,7 +713,7 @@ async def test_embedbutton_parse_and_run(bot, gA, gB, a1, users):
         isinstance(view, discord.ui.View)
         and view.timeout is None
         and len(children) == 1
-        and children[0].custom_id == "kahya:eb:dogrula"
+        and children[0].custom_id == "kahya:eb:dogrula:panel"
         and label == "Verify",
         (view, children, label),
     )
@@ -721,7 +721,7 @@ async def test_embedbutton_parse_and_run(bot, gA, gB, a1, users):
 
     reset_timers(bot)
     empty_title_msg = FakeMessage("x", users["user"], a1)
-    await action.run(empty_title_msg, "targetreply|Label||A | B")
+    await action.run(empty_title_msg, "targetreply|Label||A | B", panel_name="panel")
     empty_title_embed = OUT[-1][2].get("embed") if OUT else None
     check(
         "embedbutton run allows empty title and keeps pipes in description",
@@ -733,23 +733,26 @@ async def test_embedbutton_parse_and_run(bot, gA, gB, a1, users):
 
     direct_msg = FakeMessage("x", users["user"], a1)
     reset_timers(bot)
-    await action.run(direct_msg, "targetreply|Label|Title|Text")
-    err = await error_of(action.run(direct_msg, "targetreply|Label|Title|Text"))
+    await action.run(direct_msg, "targetreply|Label|Title|Text", panel_name="panel")
+    err = await error_of(
+        action.run(direct_msg, "targetreply|Label|Title|Text", panel_name="panel")
+    )
     check("embedbutton enforces cooldown", err and "Try again" in err, err)
 
 
-async def click(bot, name, presser, guild, channel, *, label="Verify"):
+async def rebuild_button(interaction, custom_id, label="Verify"):
     from buttons import CommandButton
 
+    raw = discord.ui.Button(label=label, custom_id=custom_id)
+    match = CommandButton.__discord_ui_compiled_template__.fullmatch(custom_id)
+    assert match is not None, custom_id
+    return await CommandButton.from_custom_id(interaction, raw, match)
+
+
+async def click(bot, name, presser, guild, channel, *, panel_name=None):
     interaction = FakeInteraction(bot, presser, guild, channel)
-    raw = discord.ui.Button(
-        label=label,
-        style=discord.ButtonStyle.primary,
-        custom_id=f"kahya:eb:{name}",
-    )
-    proto = CommandButton(name, label)
-    match = proto.template.match(raw.custom_id)
-    rebuilt = await CommandButton.from_custom_id(interaction, raw, match)
+    panel_name = panel_name if panel_name is not None else f"panel-{name}"
+    rebuilt = await rebuild_button(interaction, f"kahya:eb:{name}:{panel_name}")
     await rebuilt.callback(interaction)
     return interaction, rebuilt
 
@@ -782,28 +785,33 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     owner = users["owner"]
 
     template_ok = True
-    proto = CommandButton("dogrula", "Verify")
+    proto = CommandButton("dogrula", "panel", "Verify")
     for valid in (
-        "kahya:eb:a",
-        "kahya:eb:dogrula",
-        "kahya:eb:abc-def_123",
-        "kahya:eb:" + "a" * 32,
+        "kahya:eb:a:b",
+        "kahya:eb:dogrula:panel",
+        "kahya:eb:abc-def_123:panel-1_a",
     ):
         template_ok = template_ok and proto.template.match(valid) is not None
     invalid_ok = True
     for invalid in (
+        "kahya:eb:dogrula",  # Old one-name format.
         "kahya:eb:",
-        "kahya:eb:Bad",
-        "kahya:eb:foo bar",
-        "other:eb:foo",
-        "kahya:eb:foo/bar",
-        "kahya:eb:foo:extra",
-        "kahya:eb:" + "a" * 33,
-        "kahya:eb:abc!",
+        "kahya:eb::panel",
+        "kahya:eb:foo:",
+        "kahya:eb:Bad:panel",
+        "kahya:eb:foo:Bad",
+        "kahya:eb:foo bar:panel",
+        "other:eb:foo:panel",
+        "kahya:eb:foo:panel/2",
+        "kahya:eb:foo:panel:extra",
+        f"kahya:eb:{'a' * 33}:panel",
+        f"kahya:eb:foo:{'b' * 33}",
+        "kahya:eb:abc!:panel",
+        "kahya:eb:foo:panel\n",
     ):
         invalid_ok = invalid_ok and proto.template.match(invalid) is None
     try:
-        CommandButton("Bad")
+        CommandButton("foo", "Bad")
         construction_rejected = False
     except ValueError:
         construction_rejected = True
@@ -814,24 +822,28 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     )
 
     fake_inter = FakeInteraction(bot, users["user"], gA, a1)
-    raw_button = discord.ui.Button(
-        label="Press me", style=discord.ButtonStyle.primary, custom_id="kahya:eb:clickreply"
-    )
-    rebuilt = await CommandButton.from_custom_id(
-        fake_inter, raw_button, proto.template.match(raw_button.custom_id)
-    )
+    original = CommandButton("clickreply", "reply-panel", "Press me")
+    rebuilt = await rebuild_button(fake_inter, original.custom_id, original.label)
     check(
         "CommandButton.from_custom_id rebuilds the item",
         rebuilt.name == "clickreply"
+        and rebuilt.panel_name == "reply-panel"
         and rebuilt.label == "Press me"
-        and rebuilt.custom_id == "kahya:eb:clickreply"
+        and rebuilt.custom_id == "kahya:eb:clickreply:reply-panel"
         and rebuilt.item.style == discord.ButtonStyle.primary,
-        (rebuilt.name, rebuilt.label, rebuilt.custom_id, rebuilt.item.style),
+        (rebuilt.name, rebuilt.panel_name, rebuilt.label, rebuilt.custom_id, rebuilt.item.style),
     )
-    raw_no_label = discord.ui.Button(custom_id="kahya:eb:clickreply")
-    rebuilt_default = await CommandButton.from_custom_id(
-        fake_inter, raw_no_label, proto.template.match(raw_no_label.custom_id)
+    max_target, max_panel = "a" * 32, "b" * 32
+    longest = CommandButton(max_target, max_panel)
+    rebuilt_max = await rebuild_button(fake_inter, longest.custom_id)
+    check(
+        "maximum-length custom_id stays under 100 characters and round-trips",
+        len(longest.custom_id) < 100
+        and rebuilt_max.name == max_target
+        and rebuilt_max.panel_name == max_panel,
+        longest.custom_id,
     )
+    rebuilt_default = await rebuild_button(fake_inter, original.custom_id, label=None)
     check("CommandButton.from_custom_id defaults missing label", rebuilt_default.label == "Run")
 
     # Interaction adapter unit checks
@@ -871,7 +883,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
             return None
 
     orphan_inter = FakeInteraction(NoCogClient(), users["user"], gA, a1)
-    await CommandButton("clickreply", "Label").callback(orphan_inter)
+    await CommandButton("clickreply", "panel-clickreply", "Label").callback(orphan_inter)
     sent = orphan_inter.response.messages
     check(
         "CommandButton without Dynamic cog replies ephemerally",
@@ -882,7 +894,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
         sent,
     )
 
-    # Set up target commands through the real command system.
+    # Set up targets and panels through the real command system.
     setup_commands = [
         "!command add clickreply reply Hello {user} from {channel}",
         "!command add clickembed embed Click Title | Hello {username} from {channel}",
@@ -895,9 +907,14 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     ]
     setup_ok = True
     for command in setup_commands:
+        name = command.split()[2]
         out, _ = await say(bot, command, owner, a1)
         setup_ok = setup_ok and bool(out) and "saved" in out[0]
-    check("click target commands saved", setup_ok)
+        out, _ = await say(
+            bot, f"!command add panel-{name} embedbutton {name} | Verify | Title | Text", owner, a1
+        )
+        setup_ok = setup_ok and bool(out) and "saved (embedbutton)" in out[0]
+    check("click target and panel commands saved", setup_ok)
     out, _ = await say(bot, "!command remove clickgone", owner, a1)
     check("click target removal command works", out and "removed" in out[0], out)
     await bot.db.execute(
@@ -910,7 +927,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     # giverole click grants the role to the presser, not the panel creator.
     grant = FakeMember(_id(60))
     reset_timers(bot)
-    interaction, _ = await click(bot, "dogrula", grant, gA, a1)
+    interaction, _ = await click(bot, "dogrula", grant, gA, a1, panel_name="panel")
     log = await latest_log(bot)
     check(
         "giverole click grants role to presser and replies ephemerally",
@@ -931,7 +948,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     second_member = FakeMember(_id(61))
     # Same presser as first click, after timers are cleared, sees "already have".
     reset_timers(bot)
-    interaction2, _ = await click(bot, "dogrula", grant, gA, a1)
+    interaction2, _ = await click(bot, "dogrula", grant, gA, a1, panel_name="panel")
     check(
         "second giverole click says already have without removing",
         followup_contents(interaction2) == ["You already have the **VIP** role."]
@@ -1118,7 +1135,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     vip_role = gA.get_role(R_VIP)
     old_perms = vip_role.permissions
     vip_role.permissions = discord.Permissions(administrator=True)
-    inter_error, _ = await click(bot, "dogrula", error_user, gA, a1)
+    inter_error, _ = await click(bot, "dogrula", error_user, gA, a1, panel_name="panel")
     vip_role.permissions = old_perms
     log = await latest_log(bot)
     check(
@@ -1133,7 +1150,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     managed_user = FakeMember(_id(75))
     reset_timers(bot)
     vip_role.managed = True
-    inter_managed, _ = await click(bot, "dogrula", managed_user, gA, a1)
+    inter_managed, _ = await click(bot, "dogrula", managed_user, gA, a1, panel_name="panel")
     vip_role.managed = False
     log = await latest_log(bot)
     check(
@@ -1174,14 +1191,8 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     )
 
     # No-guild interaction
-    dm_inter = FakeInteraction(bot, FakeMember(_id(73)), None, None)
     reset_timers(bot)
-    proto_click = CommandButton("clickreply", "Verify")
-    raw = discord.ui.Button(label="Verify", custom_id="kahya:eb:clickreply")
-    rebuilt = await CommandButton.from_custom_id(
-        dm_inter, raw, proto_click.template.match(raw.custom_id)
-    )
-    await rebuilt.callback(dm_inter)
+    dm_inter, _ = await click(bot, "clickreply", FakeMember(_id(73)), None, None)
     check(
         "guild-only button interaction replies ephemerally",
         followup_contents(dm_inter) == ["This only works in a server."]
@@ -1197,7 +1208,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     )
     reset_timers(bot)
     try:
-        await CommandButton("clickreply", "Verify").callback(expired_inter)
+        await CommandButton("clickreply", "panel-clickreply", "Verify").callback(expired_inter)
         expired_survived = True
     except Exception:
         expired_survived = False
@@ -1214,7 +1225,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     )
     reset_timers(bot)
     try:
-        await CommandButton("clickreply", "Verify").callback(expired_action_inter)
+        await CommandButton("clickreply", "panel-clickreply", "Verify").callback(expired_action_inter)
         expired_action_survived = True
     except Exception:
         expired_action_survived = False
@@ -1224,7 +1235,7 @@ async def test_clicks(bot, gA, gB, a1, a2, thread, b1, users):
     )
     reset_timers(bot)
     try:
-        await CommandButton("nosuch", "Verify").callback(expired_reply_inter)
+        await CommandButton("clickgone", "panel-clickgone", "Verify").callback(expired_reply_inter)
         expired_reply_survived = True
     except Exception:
         expired_reply_survived = False
@@ -1281,6 +1292,9 @@ async def test_button_scope_uses_db_row(bot, gA, gB, a1, a2, b1, users):
         and cog._scopes.get("ping") is None
         and cog._scopes.get("clear") is None
     )
+    owner = users["owner"]
+    await say(bot, "!command add panel-ping embedbutton ping | Verify | Title | Text", owner, a1)
+    await say(bot, "!command add panel-clear embedbutton clear | Verify | Title | Text", owner, b1)
     no_role = FakeMember(_id(81))
     reset_timers(bot)
     inter_role, _ = await click(bot, "ping", no_role, gA, a1)
@@ -1317,6 +1331,69 @@ async def test_button_scope_uses_db_row(bot, gA, gB, a1, a2, b1, users):
     )
 
 
+async def test_panel_scope(bot, a1, a2, thread, b1, users):
+    vip = FakeMember(_id(86), roles=[a1.guild.get_role(R_VIP)])
+    no_role = users["user"]
+    owner = users["owner"]
+    panel = "scope-panel embedbutton"
+    payload = "scope-target | Verify | Title | Text"
+    role_error = "You don't have the required role."
+    place_error = "This isn't available here."
+    unavailable = "This button is no longer available."
+
+    await say(bot, "!command add scope-target reply scope passed", owner, a1)
+    await say(bot, f"!command add {panel} --role <@&{R_VIP}> {payload}", owner, a1)
+    _, sent = await say(bot, "!scope-panel", vip, a1)
+    button = sent[0][2]["view"].children[0]
+
+    async def press(description, member, channel, expected):
+        reset_timers(bot)
+        interaction = FakeInteraction(bot, member, channel.guild, channel)
+        await button.callback(interaction)
+        check(
+            description,
+            followup_contents(interaction) == [expected]
+            and deferred_first(interaction)
+            and followups_clean(interaction),
+            followup_contents(interaction),
+        )
+
+    await press("panel role rejects a presser even with an unrestricted target", no_role, a1, role_error)
+    await press("panel role admits a presser with the required role", vip, a1, "scope passed")
+
+    await say(bot, f"!command add {panel} --channel <#{CH_A1}> {payload}", owner, a1)
+    await press("updated panel channel rejects the old button outside scope", vip, a2, place_error)
+    await press("panel channel permits the old button in scope", vip, a1, "scope passed")
+    await press("panel channel permits threads in scope", vip, thread, "scope passed")
+
+    await say(bot, f"!command add {panel} --server {payload}", owner, a1)
+    await press("panel server rejects an unrestricted target in another server", vip, b1, place_error)
+    await press("panel server admits the presser in its server", no_role, a2, "scope passed")
+
+    await say(bot, f"!command add {panel} --role <@&{R_VIP}> {payload}", owner, a1)
+    await say(
+        bot, f"!command add scope-target reply --channel <#{CH_A2}> scope passed", owner, a1
+    )
+    await press("passing panel scope still requires target scope", vip, a1, place_error)
+    await press("passing target scope still requires panel scope", no_role, a2, role_error)
+    await press("panel scope failure takes precedence over target scope failure", no_role, a1, role_error)
+    await press("passing both scopes runs the target", vip, a2, "scope passed")
+
+    await say(bot, "!command remove scope-target", owner, a1)
+    await press("missing target takes precedence over panel scope failure", no_role, a1, unavailable)
+    await say(bot, "!command add scope-target reply scope passed", owner, a1)
+
+    await say(bot, "!command add scope-panel reply replacement", owner, a1)
+    await press("replacing a panel with a different action disables old buttons", vip, a1, unavailable)
+    await say(bot, "!command remove scope-panel", owner, a1)
+    await press("removing a panel disables its button", vip, a1, unavailable)
+
+    await say(bot, f"!command add {panel} --role <@&{R_MOD}> {payload}", owner, a1)
+    await press("old button uses the recreated panel's new role", vip, a1, role_error)
+    await press("old button works again for users in the recreated scope", users["mod"], a1, "scope passed")
+    return button.custom_id
+
+
 async def test_button_db_lookup_failure(bot, gA, a1, users):
     import cogs.dynamic as dynamic_mod
 
@@ -1324,7 +1401,7 @@ async def test_button_db_lookup_failure(bot, gA, a1, users):
     reset_timers(bot)
     failure = AsyncMock(side_effect=RuntimeError("db down"))
     with patch.object(dynamic_mod.logger, "exception") as logged_exception:
-        with patch.object(bot.db, "fetchrow", new=failure):
+        with patch.object(bot.db, "fetch", new=failure):
             interaction, _ = await click(bot, "clickreply", presser, gA, a1)
         traceback_logged = logged_exception.called
     log = await latest_log(bot)
@@ -1347,6 +1424,8 @@ async def test_button_cooldown_per_command(bot, gA, a1, users):
     out1, _ = await say(bot, f"!command add bgive1 giverole <@&{R_VIP}>", owner, a1)
     out2, _ = await say(bot, f"!command add bgive2 giverole <@&{R_MOD}>", owner, a1)
     saved = bool(out1) and "saved" in out1[0] and bool(out2) and "saved" in out2[0]
+    for panel, target in (("panel-bgive1", "bgive1"), ("panel-bgive2", "bgive2"), ("alt-bgive1", "bgive1")):
+        await say(bot, f"!command add {panel} embedbutton {target} | Verify | Title | Text", owner, a1)
 
     panel_user = FakeMember(_id(83))
     reset_timers(bot)
@@ -1360,7 +1439,7 @@ async def test_button_cooldown_per_command(bot, gA, a1, users):
     reset_timers(bot)
     inter_same1, _ = await click(bot, "bgive1", same_user, gA, a1)
     dynamic_mod._last_button_use[(same_user.id, "bgive1")] = time.monotonic() - 4
-    inter_same2, _ = await click(bot, "bgive1", same_user, gA, a1)
+    inter_same2, _ = await click(bot, "bgive1", same_user, gA, a1, panel_name="alt-bgive1")
 
     prefix_user = FakeMember(_id(85))
     reset_timers(bot)
@@ -1427,6 +1506,7 @@ async def main():
             await test_embedbutton_parse_and_run(bot, gA, gB, a1, users)
             await test_clicks(bot, gA, gB, a1, a2, thread, b1, users)
             await test_button_scope_uses_db_row(bot, gA, gB, a1, a2, b1, users)
+            saved_custom_id = await test_panel_scope(bot, a1, a2, thread, b1, users)
             await test_button_db_lookup_failure(bot, gA, a1, users)
             await test_button_cooldown_per_command(bot, gA, a1, users)
 
@@ -1437,7 +1517,9 @@ async def main():
 
                 reset_timers(bot2)
                 restart_member = FakeMember(_id(80))
-                interaction, rebuilt = await click(bot2, "dogrula", restart_member, gA, a1)
+                interaction, rebuilt = await click(
+                    bot2, "dogrula", restart_member, gA, a1, panel_name="panel"
+                )
                 registered = (
                     CommandButton.__discord_ui_compiled_template__
                     in bot2._connection._view_store._dynamic_items
@@ -1448,7 +1530,7 @@ async def main():
                     and any(r.id == R_VIP for r in restart_member.roles)
                     and followup_contents(interaction) == ["You now have the **VIP** role."]
                     and followups_clean(interaction)
-                    and rebuilt.custom_id == "kahya:eb:dogrula"
+                    and rebuilt.custom_id == "kahya:eb:dogrula:panel"
                     and registered,
                     (
                         restart_member.roles,
@@ -1456,6 +1538,20 @@ async def main():
                         registered,
                     ),
                 )
+                for member, expected in (
+                    (users["mod"], "scope passed"), (users["user"], "You don't have the required role.")
+                ):
+                    reset_timers(bot2)
+                    interaction = FakeInteraction(bot2, member, gA, a1)
+                    rebuilt = await rebuild_button(interaction, saved_custom_id)
+                    await rebuilt.callback(interaction)
+                    check(
+                        f"restarted bot enforces panel scope: {expected}",
+                        rebuilt.panel_name == "scope-panel"
+                        and followup_contents(interaction) == [expected]
+                        and followups_clean(interaction),
+                        followup_contents(interaction),
+                    )
             finally:
                 await bot2.db.close()
         finally:

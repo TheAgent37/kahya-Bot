@@ -13,6 +13,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
+from unittest import TestCase
 from unittest.mock import AsyncMock, MagicMock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -353,8 +354,51 @@ async def main():
         )
 
         # -- persistence across restart
+        # Insert directly to simulate regexes stored before add-time validation.
+        trigger_ids = {}
+        for name, match_type, pattern in (
+            ("slow", "regex", "(a|aa)+$"),
+            ("invalid", "regex", "["),
+            ("valid", "regex", r"^ready \d+$"),
+            ("exact", "exact", "["),
+            ("starts", "starts", "("),
+        ):
+            trigger_ids[name] = await bot.db.fetchval(
+                "INSERT INTO dynamic_triggers (guild_id, match_type, pattern, action_type, payload) "
+                "VALUES ($1, $2, $3, 'reply', $4) RETURNING id",
+                G_A, match_type, pattern, name,
+            )
         await bot.db.close()
-        bot2 = await make_bot(path)
+        with TestCase().assertLogs("bot.triggers", level="WARNING") as startup_logs:
+            bot2 = await make_bot(path)
+        slow_id, invalid_id = trigger_ids["slow"], trigger_ids["invalid"]
+        for trigger_id, reason in ((slow_id, "regex too slow"), (invalid_id, "invalid regex")):
+            check(
+                f"restart: warns with trigger ID for {reason}",
+                f"WARNING:bot.triggers:Skipped trigger {trigger_id} ({reason})" in startup_logs.output,
+                startup_logs.output,
+            )
+        out = await say(bot2, "!trigger list", owner, a1)
+        listing = out[0] if out else ""
+        check("restart: slow trigger omitted from list", f"`#{slow_id}`" not in listing, listing)
+        check("restart: invalid trigger omitted from list", f"`#{invalid_id}`" not in listing, listing)
+        active_ids = (1, 2, trigger_ids["valid"], trigger_ids["exact"], trigger_ids["starts"])
+        check(
+            "restart: list includes valid triggers of every match type",
+            all(f"`#{trigger_id}`" in listing for trigger_id in active_ids),
+            listing,
+        )
+        rows = await bot2.db.fetch(
+            "SELECT id FROM dynamic_triggers WHERE id IN ($1, $2) ORDER BY id",
+            slow_id, invalid_id,
+        )
+        check(
+            "restart: skipped triggers remain in SQLite",
+            rows == [{"id": slow_id}, {"id": invalid_id}],
+            rows,
+        )
+        out = await chat(bot2, "READY 123", user, a1)
+        check("restart: valid regex trigger still fires", out == ["valid"], out)
         check(
             "restart: dynamic commands reloaded from sqlite",
             bot2.get_command("hello") is not None and bot2.get_command("vault") is not None,

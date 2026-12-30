@@ -52,8 +52,8 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Supports multiple action types via factory pattern
    - Provides hybrid `command add`, `command remove`, `command list`, and `command actions`.
    - Shares role/channel/server checks across prefix commands, button clicks, and `/run`.
-   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`
-   - `handle_button()` and `/run` defer the interaction and use `_run_interaction()` to throttle per user/command, fetch the current row, check scope and `BUTTON_ACTIONS`, and run the action as the invoker through `buttons.InteractionMessage`. Results are ephemeral; successful runs log `button:<name>` or `run:<name>`.
+   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`. The button ID is `kahya:eb:<target>:<panel>`.
+   - Button clicks and `/run` defer ephemerally and run the target action as the invoker through `buttons.InteractionMessage`. Both check the target's scope and the `BUTTON_ACTIONS` whitelist. Button clicks also require the panel command to still be an `embedbutton` and check its scope before the target's. Successful runs log `button:<name>` or `run:<name>`.
    - `/run` autocomplete queries global and current-server commands by name prefix and returns at most 25 scope- and whitelist-filtered results.
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  

@@ -456,12 +456,10 @@ class KahyaHelp(commands.HelpCommand):
         await self._send_embed(embed)
 
     async def send_group_help(self, group: commands.Group) -> None:
-        embed = await self.build_group_embed(group)
-        await self._send_embed(embed)
+        await self._send_command_path(group.qualified_name)
 
     async def send_command_help(self, command: commands.Command) -> None:
-        embed = await self.build_command_embed(command)
-        await self._send_embed(embed)
+        await self._send_command_path(command.qualified_name)
 
     async def send_custom_commands_help(self) -> None:
         embed = await self.build_custom_commands_embed()
@@ -474,20 +472,57 @@ class KahyaHelp(commands.HelpCommand):
     async def send_error_message(self, error: str) -> None:
         await self._send_embed(self.build_error_embed(error))
 
+    async def _send_command_path(self, path: str) -> None:
+        # Keep hidden-but-runnable commands accessible by name without listing them.
+        direct_help = self.copy()
+        direct_help.context = self.context
+        direct_help.show_hidden = True
+
+        parent = None
+        registry = self.context.bot.all_commands
+        for key in path.split(" "):
+            # Run the same checks for denied and unknown names. Aliases share a check.
+            visible = set(await direct_help.filter_commands(dict.fromkeys(registry.values())))
+            target = registry.get(key)
+            if target not in visible or target is None:
+                name = self.remove_mentions(key)
+                if parent is None:
+                    error = await discord.utils.maybe_coroutine(self.command_not_found, name)
+                elif registry and not visible:
+                    # The default formatter counts even inaccessible subcommands.
+                    error = f'Command "{parent.qualified_name}" has no subcommands.'
+                else:
+                    error = await discord.utils.maybe_coroutine(self.subcommand_not_found, parent, name)
+                await self.send_error_message(error)
+                return
+            parent = target
+            registry = target.all_commands if isinstance(target, commands.Group) else {}
+
+        if isinstance(parent, commands.Group):
+            embed = await self.build_group_embed(parent)
+        else:
+            embed = await self.build_command_embed(parent)
+        await self._send_embed(embed)
+
     async def command_callback(
         self, ctx: commands.Context, /, *, command: str | None = None
     ) -> None:
-        if command is not None:
-            topic = command.strip().casefold()
-            if topic == CUSTOM_COMMANDS_NAME.casefold():
-                await self.prepare_help_command(ctx, command)
-                await self.send_custom_commands_help()
-                return
-            if topic == OTHER_COMMANDS_NAME.casefold():
-                await self.prepare_help_command(ctx, command)
-                await self.send_other_commands_help()
-                return
-        await super().command_callback(ctx, command=command)
+        await self.prepare_help_command(ctx, command)
+        if command is None:
+            await self.send_bot_help(self.get_bot_mapping())
+            return
+
+        topic = command.strip().casefold()
+        if topic == CUSTOM_COMMANDS_NAME.casefold():
+            await self.send_custom_commands_help()
+        elif topic == OTHER_COMMANDS_NAME.casefold():
+            await self.send_other_commands_help()
+        else:
+            cog = ctx.bot.get_cog(command)
+            if cog is not None:
+                await self.send_cog_help(cog)
+            else:
+                await self._send_command_path(command)
 
 
 class HelpView(discord.ui.View):

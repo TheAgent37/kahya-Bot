@@ -18,7 +18,8 @@ MAX_TEXT = 2000
 MAX_BULK_USERS = 25
 MAX_ROLE_DM_MEMBERS = 50
 BULK_DM_DELAY = 1.0     # seconds between direct messages in bulk actions
-NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+NAME_PATTERN = r"[a-z0-9_-]{1,32}"
+NAME_RE = re.compile(rf"^{NAME_PATTERN}$")
 _CUSTOM_REACTION_RE = re.compile(r"(?:<a?:\w{2,32}:\d{15,20}>|\w{2,32}:\d{15,20})", re.ASCII)
 _UNICODE_REACTION_RE = regex.compile(
     r"(?:\p{Regional_Indicator}{2}|[0-9#*]\ufe0f?\u20e3|(?=\p{Extended_Pictographic}|\p{Emoji_Presentation})\X)"
@@ -502,7 +503,9 @@ class EmbedButtonAction(Action):
             raise ActionError(f"Text is limited to {MAX_TEXT} characters.")
         return f"{command}|{label}|{title}|{desc}"
 
-    async def run(self, message, payload):
+    async def run(self, message, payload, *, panel_name: str | None = None):
+        if panel_name is None:
+            raise ActionError("Embed buttons need a panel command.")
         self.check_cooldown(message)
         parts = payload.split("|", 3)
         if len(parts) != 4:
@@ -516,7 +519,7 @@ class EmbedButtonAction(Action):
         from buttons import CommandButton
 
         view = discord.ui.View(timeout=None)
-        view.add_item(CommandButton(command, label))
+        view.add_item(CommandButton(command, panel_name, label))
         await _send(message, embed=embed, view=view)
 
 

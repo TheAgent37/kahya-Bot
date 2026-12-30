@@ -34,7 +34,9 @@ REGEX_PROBES = ("a" * 30 + "!", "ab" * 30)
 
 def _compile(match_type: str, pattern: str) -> regex.Pattern | None:
     if match_type == "regex":
-        return regex.compile(pattern, regex.IGNORECASE)
+        compiled = regex.compile(pattern, regex.IGNORECASE)
+        _check_regex_speed(compiled)
+        return compiled
     if match_type == "word":
         return regex.compile(r"(?<!\w)" + regex.escape(pattern) + r"(?!\w)", regex.IGNORECASE)
     return None
@@ -99,6 +101,9 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
                 trig = Trigger(**dict(row), regex=_compile(row["match_type"], row["pattern"]))
             except regex.error:
                 logger.warning("Skipped trigger %s (invalid regex)", row["id"])
+                continue
+            except ActionError:
+                logger.warning("Skipped trigger %s (regex too slow)", row["id"])
                 continue
             self._cache.setdefault(trig.guild_id, []).append(trig)
         logger.info("Loaded %d triggers", sum(len(v) for v in self._cache.values()))
@@ -185,8 +190,6 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             return
         try:
             compiled = _compile(match, pattern)
-            if match == "regex":
-                _check_regex_speed(compiled)
         except regex.error as exc:
             await ctx.send(f"Invalid regex: {exc}", allowed_mentions=NO_MENTIONS)
             return
