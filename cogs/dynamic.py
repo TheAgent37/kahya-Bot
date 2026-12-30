@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from actions import (
@@ -12,6 +14,7 @@ from actions import (
     NAME_RE,
     NO_MENTIONS,
     ActionError,
+    EmbedButtonAction,
     describe_actions,
 )
 from buttons import CommandButton, InteractionMessage
@@ -21,9 +24,9 @@ from scope import (
     channel_allowed,
     clip_lines,
     describe_scope,
-    extract_flags,
     matches_filter,
     parse_filter,
+    scope_from_args,
 )
 
 logger = logging.getLogger("bot.dynamic")
@@ -39,9 +42,13 @@ class CommandScope:
     role_ids: set[int] = field(default_factory=set)
     channel_ids: set[int] = field(default_factory=set)
 
+    @classmethod
+    def from_row(cls, row: dict) -> "CommandScope":
+        return cls(row["guild_id"], set(row["required_roles"] or ()), set(row["channel_ids"] or ()))
+
 
 def _check_scope(scope, guild, channel, member) -> None:
-    """Raise the same check failures for prefix commands and button presses."""
+    """Raise the same check failures for prefix commands and interactions."""
     if scope is None:
         return
     if scope.guild_id is not None and (guild is None or guild.id != scope.guild_id):
@@ -105,7 +112,10 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 await ctx.send("This command uses an unknown action type.")
                 return
             try:
-                await action.run(ctx.message, row["reply_text"])
+                if isinstance(action, EmbedButtonAction):
+                    await action.run(ctx.message, row["reply_text"], panel_name=name)
+                else:
+                    await action.run(ctx.message, row["reply_text"])
             except ActionError as exc:
                 await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
 
@@ -118,30 +128,45 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
 
         return predicate
 
-    async def _button_reply(self, interaction, content=None, **kwargs):
-        kwargs.setdefault("allowed_mentions", NO_MENTIONS)
+    async def _interaction_reply(self, interaction: discord.Interaction, content: str) -> None:
         try:
-            return await interaction.followup.send(content, ephemeral=True, **kwargs)
+            await interaction.followup.send(content, ephemeral=True, allowed_mentions=NO_MENTIONS)
         except discord.NotFound:
-            logger.info("Button interaction expired for %s", interaction.id)
+            logger.info("Interaction %s expired", interaction.id)
         except discord.HTTPException:
-            logger.exception("Failed to send button response")
-        return None
+            logger.exception("Failed to send interaction response")
 
-    async def handle_button(self, interaction, name: str) -> None:
+    async def handle_button(
+        self, interaction: discord.Interaction, name: str, panel_name: str
+    ) -> None:
         """Run the target command as the presser of a persistent button."""
         try:
-            await interaction.response.defer(ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
         except discord.NotFound:
             logger.info("Button interaction expired for %s", interaction.id)
             return
         except discord.HTTPException:
             logger.exception("Failed to defer button interaction")
             return
+        await self._run_interaction(
+            interaction, name, source="button", panel_name=panel_name
+        )
 
+    async def _run_interaction(
+        self,
+        interaction: discord.Interaction,
+        name: str,
+        *,
+        source: str,
+        panel_name: str | None = None,
+    ) -> None:
+        slash = source == "run"
+        log_name = f"{source}:{name}"
         guild = interaction.guild
         if guild is None:
-            await self._button_reply(interaction, "This only works in a server.")
+            if slash:
+                raise commands.NoPrivateMessage()
+            await self._interaction_reply(interaction, "This only works in a server.")
             return
 
         user = interaction.user
@@ -149,7 +174,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         key = (user.id, name)
         last = _last_button_use.get(key)
         if last is not None and now - last < BUTTON_THROTTLE:
-            await self._button_reply(interaction, "Slow down a little.")
+            await self._interaction_reply(interaction, "Slow down a little.")
             return
         if len(_last_button_use) >= MAX_BUTTON_THROTTLE_ENTRIES:
             cutoff = now - BUTTON_THROTTLE
@@ -159,63 +184,129 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 _last_button_use.clear()
         _last_button_use[key] = now
 
+        panel = None
         try:
-            row = await self.bot.db.fetchrow(
-                "SELECT action_type, reply_text, guild_id, required_roles, channel_ids "
-                "FROM dynamic_commands WHERE name = $1",
-                name,
-            )
+            if slash:
+                target = await self.bot.db.fetchrow(
+                    "SELECT action_type, reply_text, guild_id, required_roles, channel_ids "
+                    "FROM dynamic_commands WHERE name = $1",
+                    name,
+                )
+            else:
+                rows = await self.bot.db.fetch(
+                    "SELECT name, action_type, reply_text, guild_id, required_roles, channel_ids "
+                    "FROM dynamic_commands WHERE name IN ($1, $2)",
+                    panel_name,
+                    name,
+                )
+                commands_by_name = {row["name"]: row for row in rows}
+                panel = commands_by_name.get(panel_name)
+                target = commands_by_name.get(name)
         except Exception:
-            logger.exception("Failed to load button command %s", name)
-            await self._button_reply(
+            if slash:
+                raise
+            logger.exception("Failed to load panel %s or button target %s", panel_name, name)
+            await self._interaction_reply(
                 interaction, "Something went wrong while running that command."
             )
-            await self.bot.write_log("ERROR", f"button:{name}", user.id)
-            return
-        if row is None:
-            await self._button_reply(interaction, "This button is no longer available.")
+            await self.bot.write_log("ERROR", log_name, user.id)
             return
 
-        scope = CommandScope(
-            row["guild_id"],
-            set(row["required_roles"] or ()),
-            set(row["channel_ids"] or ()),
-        )
+        if slash:
+            if target is None:
+                raise OutOfScope()
+        elif panel is None or target is None or panel["action_type"] != "embedbutton":
+            await self._interaction_reply(interaction, "This button is no longer available.")
+            return
+
         try:
-            _check_scope(scope, guild, interaction.channel, user)
+            if panel is not None:
+                _check_scope(CommandScope.from_row(panel), guild, interaction.channel, user)
+            _check_scope(CommandScope.from_row(target), guild, interaction.channel, user)
         except OutOfScope:
-            await self._button_reply(interaction, "This isn't available here.")
+            if slash:
+                raise
+            await self._interaction_reply(interaction, "This isn't available here.")
             return
         except commands.MissingAnyRole:
-            await self._button_reply(interaction, "You don't have the required role.")
+            if slash:
+                raise
+            await self._interaction_reply(interaction, "You don't have the required role.")
             return
 
-        action_type = row["action_type"]
+        action_type = target["action_type"]
         if action_type not in BUTTON_ACTIONS or action_type not in ACTIONS:
-            await self._button_reply(interaction, "This button is no longer available.")
+            msg = "This command is prefix-only." if slash else "This button is no longer available."
+            await self._interaction_reply(interaction, msg)
             return
 
         message = InteractionMessage(interaction, name)
         try:
-            await ACTIONS[action_type].run(message, row["reply_text"])
+            await ACTIONS[action_type].run(message, target["reply_text"])
         except ActionError as exc:
-            await self._button_reply(interaction, str(exc))
-            await self.bot.write_log("WARNING", f"button:{name}", user.id)
+            await self._interaction_reply(interaction, str(exc))
+            await self.bot.write_log("WARNING", log_name, user.id)
             return
         except discord.NotFound:
-            logger.info("Button interaction expired while running %s", name)
+            logger.info("Interaction expired while running %s", log_name)
             return
         except Exception:
+            if slash:
+                raise
             logger.exception("Button command %s failed", name)
-            await self.bot.write_log("ERROR", f"button:{name}", user.id)
-            await self._button_reply(
+            await self.bot.write_log("ERROR", log_name, user.id)
+            await self._interaction_reply(
                 interaction, "Something went wrong while running that command."
             )
             return
 
         if not message.channel.sent:
-            await self._button_reply(interaction, "Done.")
-        await self.bot.write_log("INFO", f"button:{name}", user.id)
+            await self._interaction_reply(interaction, "Done.")
+        await self.bot.write_log("INFO", log_name, user.id)
+
+    @app_commands.command(name="run")
+    @app_commands.guild_only()
+    @app_commands.describe(name="Name of the custom command")
+    async def run(self, interaction: discord.Interaction, name: str) -> None:
+        """Run a custom command."""
+        await interaction.response.defer(ephemeral=True)
+        name = name.strip().lower()
+        if not NAME_RE.fullmatch(name):
+            raise OutOfScope()
+        await self._run_interaction(interaction, name, source="run")
+
+    @run.autocomplete("name")
+    async def run_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        guild = interaction.guild
+        current = current.strip().lower()
+        if guild is None or (current and not NAME_RE.fullmatch(current)):
+            return []
+        pattern = current.replace("_", "!_") + "%"
+        try:
+            async with asyncio.timeout(1.5):
+                rows = await self.bot.db.fetch(
+                    "SELECT name, action_type, guild_id, required_roles, channel_ids "
+                    "FROM dynamic_commands WHERE (guild_id IS NULL OR guild_id = $1) "
+                    "AND name LIKE $2 ESCAPE '!' ORDER BY name",
+                    guild.id, pattern,
+                )
+        except TimeoutError:
+            logger.warning("Timed out fetching /run autocomplete")
+            return []
+
+        choices = []
+        for row in rows:
+            action_type = row["action_type"]
+            if action_type not in BUTTON_ACTIONS or action_type not in ACTIONS:
+                continue
+            try:
+                _check_scope(CommandScope.from_row(row), guild, interaction.channel, interaction.user)
+            except (OutOfScope, commands.MissingAnyRole):
+                continue
+            choices.append(app_commands.Choice(name=row["name"], value=row["name"]))
+            if len(choices) == 25:
+                break
+        return choices
 
     def _register(self, name: str, guild_id=None, role_ids=(), channel_ids=()) -> bool:
         if not self._is_free(name):
@@ -244,7 +335,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             self._scopes.pop(name, None)
 
     # --------------------------------------------------------------- commands
-    @commands.group(name="command", invoke_without_command=True)
+    @commands.hybrid_group(name="command")
     async def command_group(self, ctx: commands.Context) -> None:
         """Manage custom commands."""
         p = ctx.clean_prefix
@@ -254,9 +345,18 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             f"`{p}command actions`"
         )
 
-    @command_group.command(name="add")
+    @command_group.command(name="add", usage="<name> <action> <args>", description="Add or update a custom command.")
+    @app_commands.guild_only()
+    @app_commands.describe(args="Arguments for the selected action", role="Required role",
+                           channel="Allowed channel", server_only="Restrict this command to this server")
+    @app_commands.choices(action=[app_commands.Choice(name=name, value=name) for name in ACTIONS])
     @admin_only(guild_only=True)
-    async def add(self, ctx: commands.Context, name: str, action: str, *, args: str) -> None:
+    async def add(
+        self, ctx: commands.Context, name: str, action: str, *, args: str,
+        role: Optional[discord.Role] = None,
+        channel: Optional[discord.abc.GuildChannel] = None,
+        server_only: bool = False,
+    ) -> None:
         """Add or update: command add <name> <action> [--role ..] [--channel ..] [--server] <args>"""
         name = name.lower().lstrip("!")
         action_obj = ACTIONS.get(action.lower())
@@ -269,7 +369,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             await ctx.send("Names must be 1-32 characters: letters, digits, `_` or `-`.")
             return
         if not self._is_free(name):
-            await ctx.send(f"`{ctx.clean_prefix}{name}` conflicts with a built-in command.")
+            await ctx.send(f"`{self._display_name(ctx, name)}` conflicts with a built-in command.")
             return
         is_owner = await ctx.bot.is_owner(ctx.author)
         existing = await self.bot.db.fetchrow(
@@ -279,7 +379,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             await ctx.send("That name is already used by another server.")
             return
         try:
-            scope, args = await extract_flags(ctx, args)
+            scope, args = await scope_from_args(ctx, args, role, channel, server_only)
             payload = await action_obj.parse(ctx, args)
         except ActionError as exc:
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
@@ -310,9 +410,10 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         )
         self._register(name, guild_id, scope.role_ids, scope.channel_ids)
         extra = f", {scope.summary()}" if scope.summary() else ""
-        await ctx.send(f"Command `{ctx.clean_prefix}{name}` saved ({action_obj.name}{extra}).")
+        await ctx.send(f"Command `{self._display_name(ctx, name)}` saved ({action_obj.name}{extra}).")
 
     @command_group.command(name="remove")
+    @app_commands.guild_only()
     @admin_only(guild_only=True)
     async def remove(self, ctx: commands.Context, name: str) -> None:
         """Remove a custom command."""
@@ -339,10 +440,14 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                     )
                     return
         if result == 0:
-            await ctx.send(f"No custom command named `{ctx.clean_prefix}{name}`.")
+            await ctx.send(f"No custom command named `{self._display_name(ctx, name)}`.")
             return
         self._unregister(name)
-        await ctx.send(f"Command `{ctx.clean_prefix}{name}` removed.")
+        await ctx.send(f"Command `{self._display_name(ctx, name)}` removed.")
+
+    @staticmethod
+    def _display_name(ctx: commands.Context, name: str) -> str:
+        return name if ctx.interaction is not None else f"{ctx.clean_prefix}{name}"
 
     @command_group.command(name="list")
     async def list_(self, ctx: commands.Context, target: Optional[str] = None) -> None:
@@ -358,7 +463,6 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             "FROM dynamic_commands ORDER BY name"
         )
         admin = await is_admin(ctx)
-        p = ctx.clean_prefix
         lines = []
         for r in rows:
             gid = r["guild_id"]
@@ -371,7 +475,8 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 continue
             scope_txt = describe_scope(gid, r["required_roles"], r["channel_ids"])
             lines.append(
-                f"`{p}{r['name']}` ({r['action_type']})" + (f" - {scope_txt}" if scope_txt else "")
+                f"`{self._display_name(ctx, r['name'])}` ({r['action_type']})"
+                + (f" - {scope_txt}" if scope_txt else "")
             )
         if not lines:
             await ctx.send("No custom commands found.")
@@ -381,7 +486,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
     @command_group.command(name="actions")
     async def show_actions(self, ctx: commands.Context) -> None:
         """Show the available action types."""
-        await ctx.send(describe_actions(), allowed_mentions=NO_MENTIONS)
+        await ctx.send(describe_actions(slash=ctx.interaction is not None), allowed_mentions=NO_MENTIONS)
 
 
 async def setup(bot: commands.Bot) -> None:

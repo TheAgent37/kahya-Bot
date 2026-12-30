@@ -281,7 +281,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
 
         button = self.make_interaction("run", user_id=USER)
         button.type = discord.InteractionType.component
-        await self.bot.get_cog("Dynamic").handle_button(button, "shared")
+        await self.bot.get_cog("Dynamic").handle_button(button, "shared", "shared-panel")
         button.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         self.assertEqual(button.followup.send.await_args.args[0], "Slow down a little.")
         self.bot.db.fetchrow.assert_awaited_once()
