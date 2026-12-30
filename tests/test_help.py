@@ -18,6 +18,7 @@ import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 
 import help as help_module  # noqa: E402
+from cogs.admin import Admin  # noqa: E402
 from cogs.dynamic import CommandScope, Dynamic as DynamicCog  # noqa: E402
 from help import (  # noqa: E402
     CUSTOM_COMMANDS_NAME,
@@ -233,6 +234,185 @@ async def invoke(bot, channel, author, content="?help"):
 
 def field_map(embed):
     return {field.name: field.value for field in embed.fields}
+
+
+def help_payload(out):
+    return [
+        (
+            content,
+            {
+                key: value.to_dict() if key in {"embed", "allowed_mentions"} else value
+                for key, value in kwargs.items()
+            },
+        )
+        for content, kwargs, _ in out
+    ]
+
+
+async def check_direct_help(bot, channel, owner, user):
+    admin = FakeMember(104)
+
+    async def fetch(query):
+        if query == "SELECT user_id FROM bot_admins":
+            return [{"user_id": admin.id}]
+        if query == "SELECT name, guild_id, required_roles, channel_ids FROM dynamic_commands":
+            return [
+                {
+                    "name": "scoped",
+                    "guild_id": channel.guild.id,
+                    "required_roles": [123],
+                    "channel_ids": [channel.id],
+                },
+            ]
+        raise AssertionError(query)
+
+    bot.owner_ids = {owner.id}
+    bot.db = NS(fetch=fetch)
+    await bot.add_cog(Admin(bot))
+    await bot.remove_cog("Dynamic")
+    await bot.add_cog(DynamicCog(bot))
+
+    async def ask(name, author=user, destination=channel):
+        out = await invoke(bot, destination, author, f"?help {name}")
+        return out[0][1]["embed"] if len(out) == 1 else discord.Embed()
+
+    unknown = await ask("nonexistent")
+    admin_group = await ask("admin")
+    admin_add = await ask("admin add")
+    check(
+        "non-admin help for admin and admin add fails at the top-level name",
+        admin_group.to_dict() == admin_add.to_dict()
+        and admin_group.title == unknown.title == "Help error"
+        and admin_group.description == 'No command called "admin" found.',
+        (admin_group.to_dict(), admin_add.to_dict()),
+    )
+
+    admin_group = await ask("admin", admin)
+    check(
+        "bot admin group help lists only runnable subcommands",
+        admin_group.title == "?admin"
+        and "**`?admin list`**" in admin_group.description
+        and "?admin add" not in admin_group.description
+        and "?admin remove" not in admin_group.description,
+        admin_group.to_dict(),
+    )
+    owner_group = await ask("admin", owner)
+    owner_add = await ask("admin add", owner)
+    check(
+        "owner sees admin group and add help",
+        owner_group.title == "?admin"
+        and "?admin add" in owner_group.description
+        and owner_add.title == "?admin add"
+        and field_map(owner_add).get("Usage") == "`?admin add <user>`",
+        (owner_group.to_dict(), owner_add.to_dict()),
+    )
+
+    checked = []
+
+    async def record_check(ctx):
+        checked.append(ctx.command.qualified_name)
+        return True
+
+    bot.add_check(record_check)
+    denied = help_payload(await invoke(bot, channel, admin, "?help admin add"))
+    denied_checks = checked.copy()
+    checked.clear()
+    missing = await ask("admin nonexistent", admin)
+    check(
+        "denied and unknown subcommand lookup run the same checks",
+        checked == denied_checks and "admin add" in checked
+        and missing.description == 'Command "admin" has no subcommand named nonexistent',
+        (checked, denied_checks, missing.to_dict()),
+    )
+    bot.remove_check(record_check)
+
+    group = bot.get_command("admin")
+    add = group.remove_command("add")
+    missing = help_payload(await invoke(bot, channel, admin, "?help admin add"))
+    group.add_command(add)
+    check("denied and absent subcommand send the same payload", denied == missing, (denied, missing))
+
+    ctx = await bot.get_context(FakeMessage("?help", user, channel))
+    start = len(channel.sent)
+    await ctx.send_help(group)
+    await ctx.send_help(add)
+    sent = channel.sent[start:]
+    check(
+        "programmatic group and command help deny an inaccessible parent",
+        len(sent) == 2
+        and all(msg[1]["embed"].description == 'No command called "admin" found.' for msg in sent),
+        help_payload(sent),
+    )
+
+    nested = commands.Group(
+        _noop, name="private", aliases=["private_alias", "@here"],
+        checks=[lambda ctx: ctx.author.id == OWNER],
+    )
+    nested.add_command(make_command("leaf", dynamic=False))
+    tool = bot.get_command("tool")
+    tool.add_command(nested)
+    for path, title in [
+        ("tool private_alias", "?tool private"), ("tool private_alias leaf", "?tool private leaf"),
+    ]:
+        hidden = await ask(path)
+        visible = await ask(path, owner)
+        check(
+            f"nested alias respects ancestor checks: {path}",
+            hidden.description == 'Command "tool" has no subcommand named private_alias'
+            and visible.title == title,
+            (hidden.to_dict(), visible.to_dict()),
+        )
+    denied_alias = await ask("tool @here")
+    tool.remove_command("private")
+    check("denied aliases sanitize mentions like unknown names", denied_alias.to_dict() == (await ask("tool @here")).to_dict())
+
+    limited = commands.Group(_noop, name="limited")
+    bot.add_command(limited)
+    limited.add_command(make_command("restricted", checks=[lambda ctx: False], dynamic=False))
+    hidden_child = await ask("limited restricted")
+    limited.remove_command("restricted")
+    check(
+        "a group with only inaccessible children reports the same miss as an empty group",
+        hidden_child.to_dict() == (await ask("limited restricted")).to_dict(),
+        hidden_child.to_dict(),
+    )
+
+    unlisted = make_command("unlisted", dynamic=False)
+    unlisted.hidden = True
+    bot.add_command(unlisted)
+    check(
+        "runnable hidden commands still have direct help",
+        (await ask("unlisted")).title == "?unlisted"
+        and "unlisted" not in (await ask(OTHER_COMMANDS_NAME)).description,
+    )
+    check("visible command aliases still show help", (await ask("p")).title == "?ping")
+    check("direct cog help still filters commands", "No commands available." in (await ask("Admin")).description)
+    dm_help = await ask("command add", owner, FakeChannel(50, None))
+    check(
+        "guild-only subcommand help in a DM is a normal help error",
+        dm_help.description == 'Command "command" has no subcommand named add',
+        dm_help.to_dict(),
+    )
+
+    same_guild = FakeChannel(channel.id + 1, channel.guild)
+    other_guild = FakeChannel(channel.id, FakeGuild(id=2))
+    with_role = FakeMember(OTHER)
+    with_role.roles = [NS(id=123)]
+    for reason, author, destination in [
+        ("role", user, channel), ("channel", with_role, same_guild), ("server", with_role, other_guild),
+    ]:
+        detail = await ask("scoped", author, destination)
+        category = await ask(CUSTOM_COMMANDS_NAME, author, destination)
+        check(
+            f"custom command help hides commands outside their {reason} scope",
+            detail.description == 'No command called "scoped" found.' and "?scoped" not in category.description,
+            (detail.to_dict(), category.to_dict()),
+        )
+    check(
+        "direct and category help show custom commands in scope",
+        (await ask("scoped", with_role)).title == "?scoped"
+        and "?scoped" in (await ask(CUSTOM_COMMANDS_NAME, with_role)).description,
+    )
 
 
 async def main():
@@ -632,6 +812,9 @@ async def main():
         and "Aliases" in huge_fields,
         (len(huge_embed), len(huge_embed.description), len(huge_fields.get("Aliases", ""))),
     )
+
+    async with await make_bot() as direct_help_bot:
+        await check_direct_help(direct_help_bot, FakeChannel(10, guild), owner, user)
 
     fails = [name for name, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")
