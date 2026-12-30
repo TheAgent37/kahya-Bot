@@ -1,7 +1,7 @@
 """Persistent button items and interaction adapters for custom commands."""
 import discord
 
-from actions import ActionError
+from actions import NAME_PATTERN, ActionError
 
 
 class InteractionChannel:
@@ -26,7 +26,7 @@ class InteractionChannel:
 
 
 class InteractionMessage:
-    """Minimal message-like object for running an action from a button press."""
+    """Minimal message-like object for running a custom action from an interaction."""
 
     def __init__(self, interaction, name=None) -> None:
         self.author = interaction.user
@@ -41,19 +41,20 @@ class InteractionMessage:
 
 class CommandButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"^kahya:eb:(?P<name>[a-z0-9_-]{1,32})$",
+    template=rf"\Akahya:eb:(?P<name>{NAME_PATTERN}):(?P<panel>{NAME_PATTERN})\Z",
 ):
-    """A persistent button whose custom_id stores the target command name."""
+    """A persistent button whose custom_id stores the target and panel command names."""
 
-    def __init__(self, name: str, label: str = "Run") -> None:
+    def __init__(self, name: str, panel_name: str, label: str = "Run") -> None:
         super().__init__(
             discord.ui.Button(
                 label=label,
                 style=discord.ButtonStyle.primary,
-                custom_id=f"kahya:eb:{name}",
+                custom_id=f"kahya:eb:{name}:{panel_name}",
             )
         )
         self.name = name
+        self.panel_name = panel_name
 
     @property
     def label(self):
@@ -61,7 +62,7 @@ class CommandButton(
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match, /):
-        return cls(match["name"], getattr(item, "label", None) or "Run")
+        return cls(match["name"], match["panel"], getattr(item, "label", None) or "Run")
 
     async def callback(self, interaction):
         cog = interaction.client.get_cog("Dynamic")
@@ -72,4 +73,4 @@ class CommandButton(
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        await cog.handle_button(interaction, self.name)
+        await cog.handle_button(interaction, self.name, self.panel_name)

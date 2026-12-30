@@ -10,6 +10,7 @@ import re
 import time
 
 import discord
+import regex
 from discord.ext import commands
 
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -17,7 +18,12 @@ MAX_TEXT = 2000
 MAX_BULK_USERS = 25
 MAX_ROLE_DM_MEMBERS = 50
 BULK_DM_DELAY = 1.0     # seconds between direct messages in bulk actions
-NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+NAME_PATTERN = r"[a-z0-9_-]{1,32}"
+NAME_RE = re.compile(rf"^{NAME_PATTERN}$")
+_CUSTOM_REACTION_RE = re.compile(r"(?:<a?:\w{2,32}:\d{15,20}>|\w{2,32}:\d{15,20})", re.ASCII)
+_UNICODE_REACTION_RE = regex.compile(
+    r"(?:\p{Regional_Indicator}{2}|[0-9#*]\ufe0f?\u20e3|(?=\p{Extended_Pictographic}|\p{Emoji_Presentation})\X)"
+)
 BUTTON_ACTION_ORDER = ("reply", "embed", "dm", "random", "role", "giverole")
 BUTTON_ACTIONS = set(BUTTON_ACTION_ORDER)
 
@@ -326,6 +332,17 @@ class ReactAction(Action):
         tokens = arg.split()
         if not 1 <= len(tokens) <= 5:
             raise ActionError(f"Usage: `{self.usage}` (1-5 emojis)")
+        if ctx.interaction is not None:
+            # Discord's synthetic slash-command message cannot be reacted to.
+            reactions = []
+            for tok in tokens:
+                if _CUSTOM_REACTION_RE.fullmatch(tok):
+                    reactions.append(tok.strip("<>").removeprefix("a:").removeprefix(":"))
+                elif _UNICODE_REACTION_RE.fullmatch(tok):
+                    reactions.append(tok)
+                else:
+                    raise ActionError(f"I can't use `{tok}` as a reaction.")
+            return " ".join(reactions)
         for tok in tokens:  # verify each emoji actually works
             try:
                 await ctx.message.add_reaction(tok)
@@ -486,7 +503,9 @@ class EmbedButtonAction(Action):
             raise ActionError(f"Text is limited to {MAX_TEXT} characters.")
         return f"{command}|{label}|{title}|{desc}"
 
-    async def run(self, message, payload):
+    async def run(self, message, payload, *, panel_name: str | None = None):
+        if panel_name is None:
+            raise ActionError("Embed buttons need a panel command.")
         self.check_cooldown(message)
         parts = payload.split("|", 3)
         if len(parts) != 4:
@@ -500,7 +519,7 @@ class EmbedButtonAction(Action):
         from buttons import CommandButton
 
         view = discord.ui.View(timeout=None)
-        view.add_item(CommandButton(command, label))
+        view.add_item(CommandButton(command, panel_name, label))
         await _send(message, embed=embed, view=view)
 
 
@@ -521,17 +540,23 @@ ACTIONS: dict[str, Action] = {
 }
 
 
-def describe_actions() -> str:
+def describe_actions(*, slash: bool = False) -> str:
     lines = [f"`{a.usage}` - {a.description}" for a in ACTIONS.values()]
     lines.append("Placeholders: `{user}` `{username}` `{server}` `{channel}` (filled for the invoking user).")
     lines.append("`dmusers`, `dmrole` and `embedbutton` work only in custom commands, not in triggers.")
     lines.append(
         "`embedbutton` targets must be `reply`, `embed`, `dm`, `random`, `role` or `giverole` commands."
     )
-    lines.append(
-        "Restrictions go right after the action name and can be combined: "
-        "`--role @Role` (any one role is enough), `--channel #channel`, `--server`. "
-        "Any restriction also limits the command to the server it was added in. "
-        "Use a mention or ID, or quotes for names with spaces."
-    )
+    if slash:
+        lines.append(
+            "Use the `role`, `channel`, or `server_only` options to restrict a command or trigger. "
+            "Any restriction also limits it to the server it was added in."
+        )
+    else:
+        lines.append(
+            "Restrictions go right after the action name and can be combined: "
+            "`--role @Role` (any one role is enough), `--channel #channel`, `--server`. "
+            "Any restriction also limits the command to the server it was added in. "
+            "Use a mention or ID, or quotes for names with spaces."
+        )
     return "\n".join(lines)

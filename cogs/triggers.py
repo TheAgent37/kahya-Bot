@@ -5,7 +5,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import discord
 import regex
+from discord import app_commands
 from discord.ext import commands
 
 from actions import ACTIONS, NO_MENTIONS, ActionError
@@ -14,9 +16,9 @@ from scope import (
     channel_allowed,
     clip_lines,
     describe_scope,
-    extract_flags,
     matches_filter,
     parse_filter,
+    scope_from_args,
 )
 
 logger = logging.getLogger("bot.triggers")
@@ -32,7 +34,9 @@ REGEX_PROBES = ("a" * 30 + "!", "ab" * 30)
 
 def _compile(match_type: str, pattern: str) -> regex.Pattern | None:
     if match_type == "regex":
-        return regex.compile(pattern, regex.IGNORECASE)
+        compiled = regex.compile(pattern, regex.IGNORECASE)
+        _check_regex_speed(compiled)
+        return compiled
     if match_type == "word":
         return regex.compile(r"(?<!\w)" + regex.escape(pattern) + r"(?!\w)", regex.IGNORECASE)
     return None
@@ -98,6 +102,9 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             except regex.error:
                 logger.warning("Skipped trigger %s (invalid regex)", row["id"])
                 continue
+            except ActionError:
+                logger.warning("Skipped trigger %s (regex too slow)", row["id"])
+                continue
             self._cache.setdefault(trig.guild_id, []).append(trig)
         logger.info("Loaded %d triggers", sum(len(v) for v in self._cache.values()))
 
@@ -145,7 +152,7 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             return  # first match wins
 
     # --------------------------------------------------------------- commands
-    @commands.group(name="trigger", invoke_without_command=True)
+    @commands.hybrid_group(name="trigger")
     async def trigger_group(self, ctx: commands.Context) -> None:
         """Manage message triggers."""
         p = ctx.clean_prefix
@@ -157,10 +164,20 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             f"Actions and restrictions: see `{p}command actions`. Triggers only work in the server they were added in."
         )
 
-    @trigger_group.command(name="add")
+    @trigger_group.command(name="add", usage="<match> <pattern> <action> <args>", description="Add a message trigger.")
+    @app_commands.guild_only()
+    @app_commands.describe(args="Arguments for the selected action", role="Required role",
+                           channel="Allowed channel", server_only="Triggers are always server-specific")
+    @app_commands.choices(
+        match=[app_commands.Choice(name=name, value=name) for name in MATCH_TYPES],
+        action=[app_commands.Choice(name=a.name, value=a.name) for a in ACTIONS.values() if a.allow_in_triggers],
+    )
     @admin_only(guild_only=True)
     async def add(
-        self, ctx: commands.Context, match: str, pattern: str, action: str, *, args: str
+        self, ctx: commands.Context, match: str, pattern: str, action: str, *, args: str,
+        role: Optional[discord.Role] = None,
+        channel: Optional[discord.abc.GuildChannel] = None,
+        server_only: bool = False,
     ) -> None:
         """Add a trigger: trigger add <match> <pattern> <action> [--role ..] [--channel ..] <args>"""
         match = match.lower()
@@ -173,8 +190,6 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             return
         try:
             compiled = _compile(match, pattern)
-            if match == "regex":
-                _check_regex_speed(compiled)
         except regex.error as exc:
             await ctx.send(f"Invalid regex: {exc}", allowed_mentions=NO_MENTIONS)
             return
@@ -197,7 +212,7 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             await ctx.send(f"This server already has {MAX_PER_GUILD} triggers.")
             return
         try:
-            scope, args = await extract_flags(ctx, args)
+            scope, args = await scope_from_args(ctx, args, role, channel, server_only)
             payload = await action_obj.parse(ctx, args)
         except ActionError as exc:
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)

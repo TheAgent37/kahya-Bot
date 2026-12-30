@@ -4,7 +4,8 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 
 ## Features
 
-- **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot.
+- **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot. Run supported actions with `/run`.
+- **Slash commands** — use Discord's command picker for bot administration, command and trigger management, and utilities.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
 - **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
@@ -29,7 +30,7 @@ schema_sqlite.sql SQLite schema (JSON list columns, INTEGER PRIMARY KEY)
 schema_mysql.sql  MySQL/MariaDB schema (JSON list columns, InnoDB, utf8mb4)
 cogs/
   admin.py        !admin add/remove/list — manages bot admins
-  dynamic.py      !command add/remove/list/actions — runtime custom commands and button clicks
+  dynamic.py      command add/remove/list/actions, /run, and persistent button clicks
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
   utils.py        !ping, !botinfo, !clear
 tests/
@@ -39,6 +40,7 @@ tests/
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
   test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
   test_help.py       embed-based help command and category dropdown tests
+  test_slash.py      slash invocation, autocomplete, and sync tests with mocked Discord and DB
 ```
 
 At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. Each cog restores its state from the database:
@@ -55,7 +57,7 @@ There are three levels:
 2. **Bot admins** — users stored in `bot_admins` (managed with `!admin add`). Can manage commands, triggers, and run `!clear`.
 3. **Everyone** — can run custom commands within their scope, use `!ping`, `!botinfo`, `!command list`, `!command actions`, `!trigger` (usage), and `!trigger list`.
 
-Authorization is checked in one predicate (`checks.admin_only`) so unauthorized users are always rejected silently — the bot behaves as if the command does not exist. Commands scoped to a server or channel are likewise silently ignored outside that scope; a missing required role produces a short message.
+Management authorization uses `checks.admin_only`. Unauthorized prefix invocations are silent. Slash invocations tell the user privately when they lack access. Commands scoped to a server or channel appear unknown outside that scope; a missing required role produces a short message.
 
 ### Actions
 
@@ -90,7 +92,7 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 
 ### Button panels
 
-`embedbutton` posts an embed with one persistent button. When someone presses it, the bot runs the named custom command as the person who pressed it. The command name is stored in the button's `custom_id`, so panels keep working after restarts and need no extra database state.
+`embedbutton` posts an embed with one persistent button. When someone presses it, the bot runs the named custom command as the person who pressed it. The target and panel command names are stored in the button's `custom_id`, so panels keep working after restarts and need no extra database state.
 
 ```
 !command add dogrula giverole Verified
@@ -104,8 +106,8 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 - Replies sent by the button target are ephemeral (visible only to the presser).
 - The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). If the role is missing, the presser sees `That role no longer exists.` If it has dangerous permissions or is no longer assignable, the presser sees `I can't assign that role.` Both checks happen before any attempt to change the role. `role` toggles the role, while `giverole` only adds it if the presser does not already have it. If Discord returns `discord.Forbidden` when the bot tries to change the role, the presser sees `I don't have permission to change that role.` When the command is created, the check is stricter: `@everyone`, managed roles, roles with moderation/admin permissions, and roles at or above the bot's top role are refused (the last with `That role is above my highest role, so I can't assign it.`).
 - Label: 1–80 characters. Title: optional, max 256 characters. Description: required, max 2000 characters; it may contain `|`.
-- `!command remove <command>` immediately disables existing panel buttons that target that command (the panel message itself stays until you delete it).
-- Restrict the panel command itself with `--role`/`--channel`: any custom command can be run by everyone in its scope, so an unrestricted panel can be pressed by everyone too.
+- Removing either the panel or target command, or changing the panel to an action other than `embedbutton`, disables its existing buttons. The panel message itself stays until you delete it.
+- On every click, the presser must pass both the panel command's scope and the target command's scope (`--role`, `--channel`, `--server`). The panel scope is checked first.
 - No database schema, environment variable, or dependency changes are needed.
 
 ### Scope restrictions
@@ -188,6 +190,56 @@ Example:
 !trigger add regex "^(hi|hey)$" random Hello | Howdy
 ```
 
+## Slash commands
+
+Invite the bot with the `bot` and `applications.commands` scopes. If sync fails with **Missing Access**, re-invite it with `applications.commands` and retry.
+
+| Slash command | What it does |
+|---|---|
+| `/ping`, `/botinfo` | Show latency and bot statistics. |
+| `/clear amount:` | Delete 1–100 messages in the current server and confirm privately. |
+| `/admin add user:`, `/admin remove user:`, `/admin list` | Manage or list bot admins. |
+| `/command add name: action: args:`, `/command remove name:`, `/command list`, `/command actions` | Manage and list custom commands and available actions. `/command list` accepts an optional `target` filter. |
+| `/trigger add match: pattern: action: args:`, `/trigger remove trigger_id:`, `/trigger list` | Manage and list message triggers. `/trigger list` accepts an optional `target` filter. |
+| `/run name:` | Run a custom command in the current server. |
+| `/sync [mode:]` | Publish slash commands globally or publish/clear them in the current server (bot owner only). |
+
+Slash replies are private. Slash management uses the same bot-owner and bot-admin rules as prefix management.
+
+For `/command add` and `/trigger add`, use the `role`, `channel`, and `server_only` options. A slash call can select one role and one channel. Prefix commands still accept repeated `--role` and `--channel` flags. Keep action arguments in `args`; for example, `/command add name:hello action:reply args:Hi {user}!`. Triggers always belong to the current server, so `server_only` does not change a trigger's server.
+
+When creating a `react` action through slash commands, Kahya checks emoji syntax at setup. Discord checks whether the emoji can be used when the action reacts to a real message.
+
+`/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons. The supported actions are `reply`, `embed`, `dm`, `random`, `role`, and `giverole`. Use the prefix for `react`, `dmusers`, `dmrole`, and `embedbutton`.
+
+### Choosing a command mode
+
+Set `COMMAND_MODE` in the environment or Portainer stack variables and restart the bot:
+
+| `COMMAND_MODE` | Commands available |
+|---|---|
+| `both` (default) | Prefix and slash commands. |
+| `slash` | Slash commands only. Use startup sync for the first publication; prefix-only commands such as `!help` and actions such as posting `embedbutton` panels are unavailable. |
+| `prefix` | Prefix commands only. Previously published slash commands may still appear in Discord until the bot owner clears those registrations as shown below. |
+
+Automatic message triggers and existing panel buttons work in all three modes.
+
+### Publishing or clearing slash commands
+
+Use the command form allowed by your mode. Sync is restricted to the bot owner.
+
+| Prefix | Slash | With slash commands enabled |
+|---|---|---|
+| `!sync` | `/sync` | Publish the current slash commands globally. |
+| `!sync guild` | `/sync mode:guild` | Publish copies of the global definitions to the current server for testing. |
+| `!sync clear` | `/sync mode:clear` | Remove the current server's copies. Globally published commands remain available. |
+
+In `prefix` mode, startup never modifies Discord's slash registrations. When you want to remove them, run `!sync` for the global commands and `!sync clear` (or `!sync guild`) in each server with its own copies.
+
+In `both` and `slash` modes, startup sync is opt-in. Set `DEV_GUILD_ID` to a test server's ID for guild-only startup sync. With `DEV_GUILD_ID` empty, set `SYNC_ON_START=true` for global startup sync. In `slash` mode, use this to publish `/sync` for the first time or to restore it if you cleared the only copy. Custom command changes are available through `/run` without another sync.
+
+The built-in sync command reserves the name `sync`. Any existing custom command with that name stays in the database and can be re-created under a different name.
+
 ## Setup
 
 ### Prerequisites
@@ -204,6 +256,9 @@ Copy `.env.example` to `.env` and fill in the values:
 |---|---|---|
 | `DISCORD_TOKEN` | — (required) | Bot token. |
 | `BOT_PREFIX` | `!` | Command prefix. |
+| `COMMAND_MODE` | `both` | Choose `both`, `slash`, or `prefix`. Takes effect after restart. |
+| `DEV_GUILD_ID` | empty | Sync slash commands only to this server on startup. |
+| `SYNC_ON_START` | `false` | Opt into global startup sync when `DEV_GUILD_ID` is empty. |
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. `postgres` is the default when the bot is run directly; the base Docker Compose file defaults to `sqlite`. |
@@ -339,10 +394,10 @@ Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fet
 
 - Every command invocation is logged to `bot_logs` as `INFO`.
 - A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
-- Denied admin attempts are logged as `WARNING` and ignored silently.
+- Denied bot-admin checks are logged as `WARNING`. Prefix invocations are silent; slash invocations receive a private reply.
 - User input errors (bad arguments, cooldowns, missing permissions) are logged as `WARNING` and answered with a short usage/error message.
 - Unexpected failures are logged as `ERROR` with a traceback and answered with a generic error message.
-- Unknown commands, out-of-scope commands, and unauthorized users get no response at all.
+- Unknown and out-of-scope prefix commands are silent. Slash invocations outside the command's server or channel receive a private `Unknown command.` reply.
 
 ## Tests
 

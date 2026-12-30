@@ -8,7 +8,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 
 ```
 .
-├── bot.py                  # Main bot application and setup
+├── bot.py                  # Bot setup, slash sync, and shared command errors
 ├── schema.sql              # Database schema definitions  
 ├── actions.py              # Action types for commands/triggers
 ├── buttons.py              # Persistent embed-button item and interaction adapter
@@ -17,10 +17,11 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ├── errors.py               # Custom exceptions
 ├── scope.py                # Scope and restriction handling
 ├── cogs/                   # Discord command extensions
-│   ├── admin.py           # Admin management
-│   ├── dynamic.py         # Dynamic custom commands
-│   ├── triggers.py        # Message trigger system
-│   └── utils.py           # Utility functions
+│   ├── admin.py           # Hybrid admin management commands
+│   ├── dynamic.py         # Custom commands, hybrid management, /run
+│   ├── triggers.py        # Message triggers and hybrid management
+│   └── utils.py           # Hybrid utilities
+├── tests/test_slash.py      # Offline slash dispatch, autocomplete, and sync
 ├── Dockerfile              # Container configuration
 ├── docker-compose.yml      # SQLite base compose file with /data volume; forces SQLITE_PATH=/data/kahya.db
 ├── docker-compose.postgres.yml  # Overlay joining the external dbnet network
@@ -38,24 +39,28 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 - Manages the database backend selected by `DB_TYPE` (PostgreSQL, MySQL, or SQLite)
 - Sets up extensions/cogs on start
 - Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; runtime dynamic commands are grouped under "Custom Commands" and other cogless commands under "Other Commands". If the bot lacks Embed Links, help falls back to clipped plain text.
-- Handles logging for commands and errors
+- Defers hybrid interactions ephemerally before command checks or logging, and handles both prefix and app-command errors. `NotAuthorized` and `OutOfScope` are silent for prefix commands; slash invocations get an ephemeral response and a warning log.
+- Registers owner-only sync as `!sync [guild|clear]` and `/sync [mode:]` in the applicable command modes. In `prefix` mode, startup leaves Discord registrations alone; `!sync` clears global slash commands and `!sync clear` clears the current server's copies.
 - Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
 - Implements graceful shutdown
 
 ### Cog System
 
-1. **Admin Cog**: Manages bot administrators through the `bot_admins` table
+1. **Admin Cog**: Manages bot administrators through the `bot_admins` table using hybrid `admin add`, `admin remove`, and `admin list` commands.
 2. **Dynamic Commands Cog**: 
    - Stores commands in `dynamic_commands` table
    - Supports multiple action types via factory pattern
-   - Implements scope checking for role/channel/server restrictions, shared by prefix commands and button clicks
-   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`
-   - `handle_button()` defers the interaction, throttles per user/command for 3 seconds, loads the command row (including scope) from the DB, re-checks scope and the button action whitelist, then runs the target action for the presser through `buttons.InteractionMessage` (ephemeral replies, `button:<name>` logs)
+   - Provides hybrid `command add`, `command remove`, `command list`, and `command actions`.
+   - Shares role/channel/server checks across prefix commands, button clicks, and `/run`.
+   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`. The button ID is `kahya:eb:<target>:<panel>`.
+   - Button clicks and `/run` defer ephemerally and run the target action as the invoker through `buttons.InteractionMessage`. Both check the target's scope and the `BUTTON_ACTIONS` whitelist. Button clicks also require the panel command to still be an `embedbutton` and check its scope before the target's. Successful runs log `button:<name>` or `run:<name>`.
+   - `/run` autocomplete queries global and current-server commands by name prefix and returns at most 25 scope- and whitelist-filtered results.
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  
    - Implements message content matching with various patterns (contains, word, exact, etc.)
    - Includes cooldown system to prevent spam
-4. **Utils Cog**: `!ping`, `!botinfo`, `!clear`
+   - Provides hybrid `trigger add`, `trigger remove`, and `trigger list`.
+4. **Utils Cog**: Hybrid `ping`, `botinfo`, and `clear`. Slash `clear` deletes only the requested messages, since there is no prefix invocation message to delete.
 
 ## Database Schema (schema.sql)
 
@@ -128,11 +133,12 @@ Handles restrictions on where and who can use commands/triggers:
   - `--role @Role` 
   - `--channel #chan`
   - `--server`
+- Slash add commands accept resolved `role`, `channel`, and `server_only` options and build the same `Scope`. Triggers are always bound to the current server.
 
 ## Key Technical Details
 
 ### Command Registration
-- Commands are dynamically registered at runtime from database entries
+- Dynamic commands are registered as prefix commands at runtime from database entries. `/run` dispatches them without registering each one in the slash command tree.
 - Uses discord.py command framework with custom checks
 - Implements scope validation during command execution  
 - Server admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
@@ -153,7 +159,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Role permission validation for sensitive actions
 - Mentions in action output and button replies are suppressed (allowed_mentions=none); names and IDs are validated before use
 - Prevention of dangerous role assignments
-- Persistent buttons always run as the presser with per-click scope/role re-checks and a strict target-action whitelist; all button replies are ephemeral and use `allowed_mentions=none`
+- Persistent buttons and `/run` run as the invoker with fresh scope and role checks and a strict target-action whitelist. Replies are ephemeral and use `allowed_mentions=none`.
 - Rate limiting on trigger execution
 
 ## Environment Setup
@@ -172,12 +178,16 @@ Database (depends on `DB_TYPE`):
 
 Optional:
 - `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
+- `DEV_GUILD_ID`: optional server ID; copies global commands and syncs only that server on startup.
+- `SYNC_ON_START`: defaults to `false`; `true` opts into global startup sync when `DEV_GUILD_ID` is empty.
+- `COMMAND_MODE`: `both` (default), `slash`, or `prefix`. Read at startup; `prefix` skips startup sync, and `slash` disables prefix dispatch.
 - Optional proxy settings for Discord API calls
 - Owner IDs for multi-owner setups (empty falls back to the Discord application owner/team)
 - Command prefix configuration
 
 ### Deployment
 - Containerized with Docker (Python 3.13 Alpine)
+- The Discord invite needs the `applications.commands` scope to publish slash commands. Re-invite with that scope if sync reports `Missing Access`.
 - Runs as non-root `botuser` account
 - Uses PostgreSQL, MySQL, or SQLite (selected by `DB_TYPE`)
 - `docker-compose.yml` is the SQLite base with a `kahya-data:/data` volume and forces `SQLITE_PATH=/data/kahya.db` (environment overrides `.env`), so the database survives rebuilds and container recreation; `docker compose down -v` deletes the volume and data. `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
@@ -186,6 +196,6 @@ Optional:
 
 The bot is designed to be extensible:
 1. Add new actions by extending the Action base class
-2. Create new commands via the command system  
-3. Modify scope handling in scope.py
-4. Enhance logging in bot.py
+2. Use hybrids for static commands that share prefix and slash behavior. Runtime custom commands use `/run` through the shared interaction runner.
+3. Modify flag and slash-option scope handling in `scope.py`.
+4. Update shared prefix/slash errors or slash sync in `bot.py`.
