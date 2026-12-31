@@ -1,6 +1,6 @@
 # Kahya
 
-A self-hosted Discord bot built with `discord.py` that lets server administrators create **custom prefix commands** and **automatic message triggers** at runtime. It stores everything in PostgreSQL, MySQL/MariaDB, or a local SQLite file (selected with `DB_TYPE`), so commands, triggers, and admins survive restarts.
+A self-hosted Discord bot built with `discord.py` that lets the bot owner and bot admins create **custom prefix commands** and **automatic message triggers** at runtime. It stores everything in PostgreSQL, MySQL/MariaDB, or a local SQLite file (selected with `DB_TYPE`), so commands, triggers, and admins survive restarts.
 
 ## Features
 
@@ -9,7 +9,7 @@ A self-hosted Discord bot built with `discord.py` that lets server administrator
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
 - **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
-- **User-based bot administration** — the bot owner(s) (`OWNER_IDS`, or the Discord application owner/team when empty) plus a DB-backed list of admin users manage content.
+- **User-based bot administration** — the bot owner(s) and users in the bot-wide `bot_admins` table manage content. No server permission is required, and Discord's Administrator permission alone grants no bot admin access.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
 - **PostgreSQL, MySQL, or SQLite** — choose the backend with `DB_TYPE`; SQLite needs no database server and keeps everything in one database file (SQLite's `-wal`/`-shm` side files appear next to it while the bot runs).
 - **Docker deployment** — small Alpine image, non-root user, connects to an existing Postgres/MySQL container or a mounted SQLite volume.
@@ -35,7 +35,7 @@ cogs/
   utils.py        !ping, !botinfo, !clear
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
-  test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
+  test_db.py         Backend and ownership tests: real SQLite file + fake PostgreSQL/MySQL drivers
   test_mysql.py      MySQL backend tests with a fake aiomysql driver
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
   test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
@@ -43,7 +43,7 @@ tests/
   test_slash.py      slash invocation, autocomplete, and sync tests with mocked Discord and DB
 ```
 
-At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. Each cog restores its state from the database:
+At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. PostgreSQL fails immediately without any connection attempts if `DB_HOST` is missing or blank. Each cog restores its state from the database:
 
 - **Admin** caches the `bot_admins` table in memory.
 - **Dynamic** reads all `dynamic_commands` and registers each one as a real `discord.py` command.
@@ -53,11 +53,11 @@ At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postg
 
 There are three levels:
 
-1. **Bot owner** — user IDs listed in `OWNER_IDS`. Can do everything, including `!admin add/remove`.
+1. **Bot owner** — user IDs listed in `OWNER_IDS`. When empty, ownership defaults to the Discord application owner or, for team-owned applications, only team admins and developers. Can do everything, including `!admin add/remove`.
 2. **Bot admins** — users stored in `bot_admins` (managed with `!admin add`). Can manage commands, triggers, and run `!clear`.
 3. **Everyone** — can run custom commands within their scope, use `!ping`, `!botinfo`, `!command list`, `!command actions`, `!trigger` (usage), and `!trigger list`.
 
-Management authorization uses `checks.admin_only`. Unauthorized prefix invocations are silent. Slash invocations tell the user privately when they lack access. Commands scoped to a server or channel appear unknown outside that scope; a missing required role produces a short message.
+For commands protected by `checks.admin_only`, users without bot admin access get no prefix reply. Listed admins trying owner-only commands get `Only the bot owner can use this command.` The separate `!sync` owner check gives that reply to any non-owner. Slash invocations tell the user privately when they lack access. Outside the allowed server or channel, prefix commands are silent and button clicks get a private explanation. A missing required role produces a short message.
 
 ### Actions
 
@@ -68,7 +68,7 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `reply` | `reply <text>` | Sends a plain message via the channel. |
 | `embed` | `embed <title> \| <description>` | Title is optional; description required; title max 256 chars. |
 | `dm` | `dm <text>` | DMs the invoking user. Replies with a hint if DMs are closed. |
-| `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. Targets are validated at creation (mentions or numeric IDs); an account the bot already knows to be a bot (cached as a server member or user) is rejected at creation. At run time bots and the invoker are skipped; IDs that are not members of the server and closed DMs count as failed. Commands only. |
+| `dmusers` | `dmusers <@user \| id ...> \| <text>` | DMs up to 25 users. At creation, accepts mentions or numeric IDs, including unknown IDs, and rejects bots known to the server member or global user cache. Runs only in a server, using cached members. Bots and the invoker are skipped; missing members and closed DMs count as failed. Commands only. |
 | `dmrole` | `dmrole <@role \| name \| id> \| <text>` | DMs eligible members with the role. Server-only, max 50 recipients (bots and the invoker are not counted); closed DMs count as failed. With zero recipients, replies `No one to message in that role.` Commands only. |
 | `react` | `react <emoji> [emoji ...]` | 1–5 emojis; validated at creation time. |
 | `random` | `random <option 1> \| <option 2> \| ...` | At least 2 options. |
@@ -76,9 +76,11 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `giverole` | `giverole <@role \| name \| id>` | Gives a role to the invoking user and never removes it. Same permission checks as `role`. Server-only. |
 | `embedbutton` | `embedbutton <command> \| <button label> \| <title> \| <description>` | Posts an embed with one persistent button that runs an allowed command as the person who presses it. Commands only. Label 1–80 chars; title optional (max 256); description required (max 2000) and may contain `\|`. |
 
-Text payloads are limited to 2000 characters. All bot messages are sent with `allowed_mentions=none` so user input cannot ping anyone.
+Text payloads are limited to 2000 characters. The bot-wide default is `allowed_mentions=none` so user input cannot ping anyone.
 
-Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. `dmrole` starts its action cooldown only when it attempts to send DMs. A call blocked by an action cooldown returns `Try again in Ns.`. For button clicks the action cooldown is tracked per target command (each panel has a single button that runs one target command). Button clicks also have a 3-second per-user, per-command throttle (`Slow down a little.`).
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. `dmrole` starts its action cooldown only when it attempts to send DMs. Repeating the same custom prefix command or button within 3 seconds hits the per-user throttle first (`Slow down. Try again in …s.` or `Slow down a little.`). If the action cooldown is still active after that, the reply is `Try again in Ns.` Button clicks and `/run` share cooldowns per target command.
+
+Cooldowns are best-effort, in memory, and reset on restart. At capacity, the action and button maps prune stale entries and clear if still full, which can end some cooldowns early. The trigger map clears when it exceeds 2,000 entries.
 
 Supported placeholders in text payloads: `{user}` (mention), `{username}` (display name), `{server}`, `{channel}`. In `dmusers` and `dmrole`, placeholders are filled from the invoking user, not each recipient.
 
@@ -103,19 +105,19 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 - Allowed target actions: `reply`, `embed`, `dm`, `random`, `role`, `giverole`.
 - `react`, `dmusers`, `dmrole`, and `embedbutton` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). `embedbutton` cannot be used in triggers.
 - The command runs as the presser. The identity comes from the Discord interaction itself; no user ID is passed or parsed, and the panel creator's identity or permissions are never used.
-- Replies sent by the button target are ephemeral (visible only to the presser).
+- Interaction replies are ephemeral (visible only to the presser). A successful `dm` sends a normal DM to the presser, then an ephemeral `Done.`
 - The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). If the role is missing, the presser sees `That role no longer exists.` If it has dangerous permissions or is no longer assignable, the presser sees `I can't assign that role.` Both checks happen before any attempt to change the role. `role` toggles the role, while `giverole` only adds it if the presser does not already have it. If Discord returns `discord.Forbidden` when the bot tries to change the role, the presser sees `I don't have permission to change that role.` When the command is created, the check is stricter: `@everyone`, managed roles, roles with moderation/admin permissions, and roles at or above the bot's top role are refused (the last with `That role is above my highest role, so I can't assign it.`).
 - Label: 1–80 characters. Title: optional, max 256 characters. Description: required, max 2000 characters; it may contain `|`.
-- Removing either the panel or target command, or changing the panel to an action other than `embedbutton`, disables its existing buttons. The panel message itself stays until you delete it.
+- While either command is missing or the panel is no longer an `embedbutton`, clicks return `This button is no longer available.` The panel message stays unchanged. Reusing the target name for an allowed action lets old buttons run the new command if the presser passes both scope checks.
 - On every click, the presser must pass both the panel command's scope and the target command's scope (`--role`, `--channel`, `--server`). The panel scope is checked first.
 - No database schema, environment variable, or dependency changes are needed.
 
 ### Scope restrictions
 
-Restriction flags go immediately after the action name and can be combined:
+Restriction flags go immediately after the action name and can be combined. Use a Discord mention, a numeric ID, or a quoted name (even for one word); bare names and literal `#name` are not accepted.
 
-- `--role <@role | id | "role name">` — any one of the listed roles is enough (max 5 roles).
-- `--channel <#channel | id | "channel name">` — allowed channels (max 10 channels). Threads and category children match their parent channel.
+- `--role <mention | id | "role name">` — any one of the listed roles is enough (max 5 roles).
+- `--channel <mention | id | "channel name">` — allowed channels (max 10 channels). Threads and category children match their parent channel.
 - `--server` — pin to the server where the command was added. Any restriction flag implies this.
 
 Any restriction locks the command to the server it was added in. Re-adding a command overwrites it, including clearing restrictions if no flags are passed. Only the bot owner can create a global (server-independent) command by passing no flags; commands added by other admins are always pinned to their own server.
@@ -145,7 +147,7 @@ Prefix is `!` by default (`BOT_PREFIX`).
 | `!command list [server/role/channel id]` | everyone | List custom commands. Non-admins see only global commands and those of the current server. |
 | `!command actions` | everyone | Show available actions, placeholders, and restriction flags. |
 
-Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot. A server admin can replace or remove a command owned by their server; global commands and commands owned by another server can only be changed or removed by the bot owner. Replacing a command also replaces its scope. Custom commands have a 3-second per-user cooldown (`Slow down` is returned on a repeat call).
+Command names must match `[a-z0-9_-]{1,32}`, are lowercased, and cannot shadow a built-in command. Names are unique across the whole bot. A bot admin can replace or remove a command owned by the current server; global commands and commands owned by another server can only be changed or removed by the bot owner. Replacing a command also replaces its scope. Each custom prefix command has a 3-second per-user cooldown.
 
 Examples:
 
@@ -178,7 +180,7 @@ Match types (all case-insensitive, checked against the first 500 characters of a
 Patterns are limited to 100 characters. Limits and behavior:
 
 - 5-second cooldown per trigger per channel.
-- Maximum 50 triggers per server.
+- Adds are serialized per server and stop at 50 loaded triggers. Loading warns once per server with more than 50 stored triggers and never truncates the list to the limit.
 - Only the first matching trigger fires per message.
 - Messages that are real commands (e.g. `!ping`) do not fire triggers.
 - The `dmusers`, `dmrole`, and `embedbutton` actions cannot be attached to triggers.
@@ -260,10 +262,10 @@ Copy `.env.example` to `.env` and fill in the values:
 | `DEV_GUILD_ID` | empty | Sync slash commands only to this server on startup. |
 | `SYNC_ON_START` | `false` | Opt into global startup sync when `DEV_GUILD_ID` is empty. |
 | `LOG_RETENTION_DAYS` | `30` | Days to keep rows in `bot_logs`; `0` disables automatic cleanup. |
-| `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, the owner of the Discord application (or its team) is used. |
+| `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, defaults to the application owner or, for team-owned applications, only team admins and developers. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. `postgres` is the default when the bot is run directly; the base Docker Compose file defaults to `sqlite`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). Defaults to `bot.db` outside Docker; the base Docker Compose file forces `/data/kahya.db` on the `kahya-data` volume. |
-| `DB_HOST` | — (required when `DB_TYPE=postgres`) | PostgreSQL host (the container name on `DB_NETWORK` in Docker). Ignored for SQLite and MySQL. |
+| `DB_HOST` | — (required when `DB_TYPE=postgres`) | Any reachable PostgreSQL hostname, network alias or IP address (for example, the container name on `DB_NETWORK` in Docker). Ignored for SQLite and MySQL. |
 | `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
 | `POSTGRES_USER` | `botuser` | PostgreSQL user (when `DB_TYPE=postgres`). |
 | `POSTGRES_PASSWORD` | — | PostgreSQL password (when `DB_TYPE=postgres`). |
@@ -321,7 +323,7 @@ Create the database and user beforehand; the bot creates its own tables at start
 
 ### Docker
 
-The base `docker-compose.yml` runs the bot with SQLite and a named volume for the database file. The compose file forces `SQLITE_PATH=/data/kahya.db` via `environment:`, which overrides any `SQLITE_PATH` value in `.env`. Set this in `.env`:
+The base `docker-compose.yml` selects the backend with `DB_TYPE` (default `sqlite`) and mounts a named volume for SQLite. The compose file forces `SQLITE_PATH=/data/kahya.db` via `environment:`, which overrides any `SQLITE_PATH` value in `.env`. To select SQLite explicitly, set this in `.env`:
 
 ```env
 DB_TYPE=sqlite
@@ -388,16 +390,17 @@ All three schemas define the same tables:
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
 
-Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `purge_logs`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
+Cogs use the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `purge_logs`, `apply_schema`, `close`) and the `save_command` helper for ownership-guarded writes. `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
 
 ## Logging & errors
 
-- Every command invocation is logged to `bot_logs` as `INFO`.
+- `on_command` logs prefix and hybrid invocations to `bot_logs` as `INFO` before checks. Successful buttons and `/run` log `INFO` as `button:<name>` and `run:<name>`.
 - A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
-- Denied bot-admin checks are logged as `WARNING`. Prefix invocations are silent; slash invocations receive a private reply.
-- User input errors (bad arguments, cooldowns, missing permissions) are logged as `WARNING` and answered with a short usage/error message.
-- Unexpected failures are logged as `ERROR` with a traceback and answered with a generic error message.
-- Unknown and out-of-scope prefix commands are silent. Slash invocations outside the command's server or channel receive a private `Unknown command.` reply.
+- Denied bot-admin checks log `WARNING`. Non-admins get no prefix reply; slash denials are private. A failed owner check logs `WARNING` and replies `Only the bot owner can use this command.`
+- Framework errors (bad arguments, command cooldowns, missing permissions) log `WARNING` and get a short reply. Validation handled inside cogs and `ActionError` caught by a custom prefix command (including action cooldowns) add no warning. Button and `/run` action errors log `WARNING` and reply privately.
+- A trigger `ActionError` sends its message and then logs `INFO`. An unexpected trigger failure logs `ERROR` without a user reply.
+- Unexpected command or button failures log `ERROR` and get a generic reply. Tracebacks go to the application log.
+- Unknown and out-of-scope prefix commands are silent. Outside the allowed server or channel, slash invocations receive a private `Unknown command.` and button clicks receive a private `This isn't available here.`
 
 ## Tests
 
@@ -405,11 +408,12 @@ The tests do not contact Discord, PostgreSQL, or MySQL. Run them from the projec
 
 ```bash
 python tests/test_offline.py     # cogs with fake Discord objects + in-memory fake DB
-python tests/test_db.py          # backend layer: real SQLite file + fake PostgreSQL wrapper
+python tests/test_db.py          # backend layer and command ownership: SQLite + fake PostgreSQL/MySQL drivers
 python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
 python tests/test_help.py        # embed help command and category dropdown (fake Discord objects)
+python tests/test_slash.py       # slash dispatch, autocomplete, and sync
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; all six exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+All seven print a summary and exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.

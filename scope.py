@@ -68,7 +68,7 @@ async def extract_flags(ctx: commands.Context, text: str) -> tuple[Scope, str]:
         text = text[m.end():]
 
     if _BAD_FLAG_RE.match(text):
-        raise ActionError('Usage: `--role <@role|id|"name">`, `--channel <#channel|id|"name">`, `--server`')
+        raise ActionError('Usage: `--role <mention|id|"name">`, `--channel <mention|id|"name">`, `--server`')
     if scope.guild_bound and ctx.guild is None:
         raise ActionError("Restrictions only work in a server.")
     return scope, text

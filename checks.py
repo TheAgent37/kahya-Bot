@@ -16,7 +16,7 @@ def admin_only(*, owner_only: bool = False, guild_only: bool = False, bot_permis
     decorators in either order (it depends on how often the command object is copied),
     so splitting this into several decorators could answer strangers before the
     authorization check runs. Here the authorization check always runs first, and
-    unauthorized users are ignored silently.
+    non-admins get no prefix reply and a private slash denial.
     """
 
     async def predicate(ctx: commands.Context) -> bool:

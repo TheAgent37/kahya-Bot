@@ -165,6 +165,46 @@ async def chat(bot, content, author, channel):
     return [c if c is not None else kw.get("embed") for _, c, kw in OUT[start:]]
 
 
+async def check_trigger_limit(bot):
+    from cogs.triggers import Triggers
+
+    async def seed(guild_id, count):
+        for i in range(count):
+            await bot.db.execute(
+                "INSERT INTO dynamic_triggers (guild_id, match_type, pattern, action_type, payload) "
+                "VALUES ($1, 'exact', $2, 'reply', 'ok')", guild_id, str(i),
+            )
+
+    await seed(10, 49)
+    cog = Triggers(bot)
+    await cog.cog_load()
+    ctx = NS(guild=NS(id=10), author=NS(id=ADMIN), interaction=None, send=AsyncMock())
+    await asyncio.gather(*(
+        cog.add.callback(cog, ctx, "word", f"race{i}", "reply", args="ok")
+        for i in range(5)
+    ))
+    replies = [call.args[0] for call in ctx.send.await_args_list]
+    check("only one concurrent trigger add gets the last slot",
+          sum("added" in r for r in replies) == 1
+          and replies.count("This server already has 50 triggers.") == 4, replies)
+    counts = "SELECT COUNT(*) FROM dynamic_triggers WHERE guild_id = $1"
+    check("concurrent trigger adds stop at 50 in both cache and SQLite",
+          len(cog._cache[10]) == await bot.db.fetchval(counts, 10) == 50)
+
+    await seed(20, 52)
+    await seed(30, 51)
+    reloaded = Triggers(bot)
+    with TestCase().assertLogs("bot.triggers", level="INFO") as logs:
+        await reloaded.cog_load()
+    warnings = [record.getMessage() for record in logs.records if record.levelname == "WARNING"]
+    check("load warns once per over-limit guild and never at 50",
+          len(warnings) == 2 and any("20" in w and "52" in w for w in warnings)
+          and any("30" in w and "51" in w for w in warnings), warnings)
+    for guild_id, count in ((20, 52), (30, 51)):
+        check(f"load retains all {count} triggers for guild {guild_id}",
+              len(reloaded._cache[guild_id]) == await bot.db.fetchval(counts, guild_id) == count)
+
+
 async def main():
     with tempfile.TemporaryDirectory() as td:
         path = pathlib.Path(td) / "bot.db"
@@ -428,6 +468,12 @@ async def main():
             rows,
         )
         await bot2.db.close()
+
+        limit_bot = await make_bot(pathlib.Path(td) / "limits.db")
+        try:
+            await check_trigger_limit(limit_bot)
+        finally:
+            await limit_bot.close()
 
     fails = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} passed")

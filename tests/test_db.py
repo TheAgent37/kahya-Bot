@@ -3,14 +3,19 @@
 Run from the project folder:
     python tests/test_db.py
 
-SQLite tests use a real temporary database file. The PostgreSQL wrapper is
-tested against a fake pool; no PostgreSQL server is required.
+SQLite tests use a real temporary database file. The PostgreSQL and MySQL
+wrappers use fake drivers; no database server is required.
 """
 import asyncio
 import os
 import pathlib
+import re
+import sqlite3
 import sys
 import tempfile
+from contextlib import closing
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -330,11 +335,119 @@ async def test_postgres_wrapper():
         check("postgres close closes pool", pool.closed)
 
 
+async def test_command_ownership():
+    """Run the cog against each backend, using SQLite to evaluate the fake drivers' SQL."""
+    import discord
+    from discord.ext import commands
+    from actions import ACTIONS
+    from cogs.dynamic import Dynamic
+    from db import MySQLDatabase, PostgresDatabase, SQLiteDatabase
+    from test_mysql import FakeCursor, FakePool
+
+    with tempfile.TemporaryDirectory() as td, closing(sqlite3.connect(
+        os.path.join(td, "drivers.db"), isolation_level=None, detect_types=sqlite3.PARSE_DECLTYPES
+    )) as store:
+        store.executescript((pathlib.Path(__file__).resolve().parents[1] / "schema_sqlite.sql").read_text())
+
+        class CommandPgPool(FakePgPool):
+            async def execute(self, sql, *args):
+                count = store.execute(sql.replace("$", "?"), args).rowcount
+                return f"INSERT 0 {count}"
+
+            async def fetchrow(self, sql, *args):
+                row = store.execute(sql.replace("$", "?"), args).fetchone()
+                return {"guild_id": row[0]} if row else None
+
+        class CommandCursor(FakeCursor):
+            async def execute(self, sql, args=()):
+                # Adapt the driver's dialect, preserving all assignment expressions.
+                if "FOR UPDATE" in sql:
+                    assert store.in_transaction, "ownership check must still hold the row lock"
+                sql = sql.replace("%s", "?").replace(" FOR UPDATE", "")
+                prefix, duplicate, update = sql.partition("ON DUPLICATE KEY UPDATE")
+                if duplicate:
+                    update = re.sub(r"VALUES\((\w+)\)", r"excluded.\1", update)
+                    sql = prefix + "ON CONFLICT(name) DO UPDATE SET " + update.replace("IF(", "IIF(")
+                before = store.execute("SELECT * FROM dynamic_commands").fetchone()
+                cur = store.execute(sql, args)
+                self.description = cur.description
+                self._rows = cur.fetchall()
+                self.rowcount = cur.rowcount
+                if duplicate and before:
+                    after = store.execute("SELECT * FROM dynamic_commands").fetchone()
+                    self.rowcount = int(pool.found_rows) if before == after else 2
+
+        pool = FakePool()
+        pool.found_rows = False
+        pool.conn.cursor_obj = CommandCursor(pool)
+        pool.conn.begin = AsyncMock(side_effect=lambda: store.execute("BEGIN"))
+        pool.conn.commit = AsyncMock(side_effect=store.commit)
+        pool.conn.rollback = AsyncMock(side_effect=store.rollback)
+        sqlite = await SQLiteDatabase.connect(os.path.join(td, "real.db"))
+        await sqlite.apply_schema()
+        try:
+            for db in (sqlite, PostgresDatabase(CommandPgPool()), MySQLDatabase(pool)):
+                bot = commands.Bot(command_prefix="!", intents=discord.Intents.none(), owner_ids={1})
+                bot.db = db
+                cog = Dynamic(bot)
+                ctx = NS(bot=bot, author=NS(id=2), guild=NS(id=10), interaction=None,
+                         clean_prefix="!", send=AsyncMock())
+                select = "SELECT * FROM dynamic_commands WHERE name = 'race'"
+
+                async def read_row():
+                    if db is sqlite:
+                        return await db.fetchrow(select)
+                    return store.execute(select).fetchone()
+
+                cases = [(20, False), (None, False)]
+                if db.name == "mysql":
+                    cases.append((30, True))  # Also exercise CLIENT.FOUND_ROWS.
+                for winner, found_rows in cases:
+                    pool.found_rows = found_rows
+                    # Ownership passes at SELECT. Another save wins during parse.
+                    await db.execute("DELETE FROM dynamic_commands")
+                    await db.execute("INSERT INTO dynamic_commands (name, reply_text, guild_id) "
+                                     "VALUES ('race', 'original', 10)")
+                    snapshots = []
+
+                    async def interleave(ctx, args):
+                        await db.execute("UPDATE dynamic_commands SET action_type = 'dm', "
+                                         "reply_text = 'winner', required_roles = $1, guild_id = $2, "
+                                         "channel_ids = $3 WHERE name = 'race'", [77], winner, [88])
+                        snapshots.append(await read_row())
+                        return args
+
+                    with patch.object(ACTIONS["reply"], "parse", interleave):
+                        await cog.add.callback(cog, ctx, "race", "reply", args="loser")
+                    check(f"{db.name}: concurrent owner {winner} keeps every column",
+                          snapshots == [await read_row()])
+                    check(f"{db.name}: rejected save for owner {winner} never registers",
+                          ctx.send.await_args.args == ("That name is already used by another server.",)
+                          and bot.get_command("race") is None)
+                    cog._unregister("race")
+
+                pool.found_rows = False
+                ctx.author.id = 1
+                await cog.add.callback(cog, ctx, "race", "reply", args="--server allowed")
+                ctx.author.id = 2
+                cog._unregister("race")
+                await cog.add.callback(cog, ctx, "race", "reply", args="allowed")
+                check(f"{db.name}: identical guild save succeeds after owner override",
+                      "saved" in ctx.send.await_args.args[0] and bot.get_command("race") is not None)
+                await cog.add.callback(cog, ctx, "race", "reply", args="changed")
+                row = await read_row()
+                check(f"{db.name}: same guild can change the payload",
+                      (row["reply_text"] if db is sqlite else row[1]) == "changed")
+        finally:
+            await sqlite.close()
+
+
 async def main():
     try:
         await test_sqlite()
         await test_unknown_backend()
         await test_postgres_wrapper()
+        await test_command_ownership()
     finally:
         for key in ("DB_TYPE", "SQLITE_PATH"):
             os.environ.pop(key, None)

@@ -6,4 +6,4 @@ class NotAuthorized(commands.CheckFailure):
 
 
 class OutOfScope(commands.CheckFailure):
-    """The command exists, but not in this server/channel. Ignored silently."""
+    """Outside the command's server/channel. Silent for prefix, private denial otherwise."""
