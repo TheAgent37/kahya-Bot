@@ -1475,6 +1475,42 @@ async def test_button_cooldown_per_command(bot, gA, a1, users):
     )
 
 
+async def test_sequence_buttons(bot, guild, channel, owner):
+    add = f"!command add verifyseq sequence --role <@&{R_MOD}> giverole <@&{R_VIP}> ; "
+    panel = "!command add panel-verifyseq embedbutton verifyseq | Verify | Welcome | Press"
+    await say(bot, add + "dm Welcome {username} ; reply Done", owner, channel)
+    out, _ = await say(bot, panel, owner, channel)
+    check("panel accepts an eligible sequence", out and "saved" in out[0], out)
+    denied = FakeMember(_id(86))
+    inter, _ = await click(bot, "verifyseq", denied, guild, channel)
+    check("sequence scope enforced before role or DM", not denied.added and not denied.dms
+          and followup_contents(inter) == ["You don't have the required role."] and followups_clean(inter))
+
+    member = FakeMember(_id(87), roles=[guild.get_role(R_MOD)])
+    inter, _ = await click(bot, "verifyseq", member, guild, channel)
+    check("sequence button uses presser and private, mention-free followups",
+          deferred_first(inter) and followups_clean(inter)
+          and followup_contents(inter) == ["You now have the **VIP** role.", "Done"]
+          and guild.get_role(R_VIP) in member.roles and len(member.dms) == 1
+          and member.dms[0][0] == f"Welcome {member.display_name}" and no_mentions(member.dms[0][1]))
+    blocked = FakeMember(_id(88), roles=[guild.get_role(R_MOD)])
+    blocked.dm_error = discord.Forbidden(NS(status=403, reason="Forbidden"), "closed")
+    inter, _ = await click(bot, "verifyseq", blocked, guild, channel)
+    replies = followup_contents(inter)
+    check("button DM failure retains role, explains step privately and stops",
+          guild.get_role(R_VIP) in blocked.roles and followups_clean(inter)
+          and len(replies) == 2 and "Step 2 (dm)" in replies[1], replies)
+
+    await say(bot, add + "react ✅", owner, channel)
+    out, _ = await say(bot, panel, owner, channel)
+    check("panel creation rejects a final reaction", out and "can't run" in out[0], out)
+    other = FakeMember(_id(89), roles=[guild.get_role(R_MOD)])
+    inter, _ = await click(bot, "verifyseq", other, guild, channel)
+    check("existing button rejects unsafe replacement before role grant",
+          not other.added and followups_clean(inter)
+          and followup_contents(inter) == ["This button is no longer available."])
+
+
 async def main():
     with tempfile.TemporaryDirectory() as td:
         path = pathlib.Path(td) / "bot.db"
@@ -1509,6 +1545,7 @@ async def main():
             saved_custom_id = await test_panel_scope(bot, a1, a2, thread, b1, users)
             await test_button_db_lookup_failure(bot, gA, a1, users)
             await test_button_cooldown_per_command(bot, gA, a1, users)
+            await test_sequence_buttons(bot, gA, a1, owner)
 
             # Simulated restart: a fresh bot/cog still resolves the same custom_id.
             bot2 = await make_bot(path)

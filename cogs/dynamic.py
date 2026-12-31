@@ -10,12 +10,13 @@ from discord.ext import commands
 
 from actions import (
     ACTIONS,
-    BUTTON_ACTIONS,
     NAME_RE,
     NO_MENTIONS,
     ActionError,
     EmbedButtonAction,
+    button_allowed,
     describe_actions,
+    send_action_error,
 )
 from buttons import CommandButton, InteractionMessage
 from checks import admin_only, is_admin
@@ -118,7 +119,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 else:
                     await action.run(ctx.message, row["reply_text"])
             except ActionError as exc:
-                await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
+                await send_action_error(ctx, exc)
 
         return callback
 
@@ -236,7 +237,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             return
 
         action_type = target["action_type"]
-        if action_type not in BUTTON_ACTIONS or action_type not in ACTIONS:
+        if not button_allowed(action_type, target["reply_text"]):
             msg = "This command is prefix-only." if slash else "This button is no longer available."
             await self._interaction_reply(interaction, msg)
             return
@@ -286,7 +287,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         try:
             async with asyncio.timeout(1.5):
                 rows = await self.bot.db.fetch(
-                    "SELECT name, action_type, guild_id, required_roles, channel_ids "
+                    "SELECT name, action_type, reply_text, guild_id, required_roles, channel_ids "
                     "FROM dynamic_commands WHERE (guild_id IS NULL OR guild_id = $1) "
                     "AND name LIKE $2 ESCAPE '!' ORDER BY name",
                     guild.id, pattern,
@@ -297,8 +298,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
 
         choices = []
         for row in rows:
-            action_type = row["action_type"]
-            if action_type not in BUTTON_ACTIONS or action_type not in ACTIONS:
+            if not button_allowed(row["action_type"], row["reply_text"]):
                 continue
             try:
                 _check_scope(CommandScope.from_row(row), guild, interaction.channel, interaction.user)
