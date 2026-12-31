@@ -23,6 +23,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 │   ├── __init__.py        # Package marker
 │   ├── admin.py           # Hybrid admin management commands
 │   ├── dynamic.py         # Custom commands, hybrid management, /run
+│   ├── schedules.py       # Hybrid recurring messages and delivery loop
 │   ├── triggers.py        # Message triggers and hybrid management
 │   └── utils.py           # Hybrid utilities
 ├── tests/                  # Offline test scripts
@@ -32,6 +33,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 │   ├── test_sqlite_e2e.py # SQLite cog and restart tests
 │   ├── test_buttons.py    # Persistent buttons and role actions
 │   ├── test_help.py       # Embed help and category dropdown
+│   ├── test_schedules.py  # Offline schedule commands, clock, failures and recovery
 │   └── test_slash.py      # Slash dispatch, autocomplete, and sync
 ├── .github/workflows/      # CI and image publishing
 │   ├── tests.yml          # Offline tests
@@ -80,6 +82,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Includes cooldown system to prevent spam
    - Provides hybrid `trigger add`, `trigger remove`, and `trigger list`.
 4. **Utils Cog**: Hybrid `ping`, `botinfo`, and `clear`. Slash `clear` deletes only the requested messages, since there is no prefix invocation message to delete.
+5. **Schedules Cog**: Registers the hybrid `schedule` group before dynamic commands. One loop waits for readiness, polls every 30 seconds in every `COMMAND_MODE` and cancels on unload. Up to four workers per cog deliver through discord.py's rate-limited client.
 
 ## Database Schema (schema.sql)
 
@@ -117,6 +120,12 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - user_id: BIGINT PRIMARY KEY
    - added_by: BIGINT
    - added_at: TIMESTAMPTZ NOT NULL DEFAULT now()
+
+5. **schedules**
+   - `id`, `guild_id`, `channel_id`, `created_by`, `action_type`, parsed `payload`
+   - `cadence`, `daily_minute`, `offset_minutes`, `interval_seconds`, `next_due`, `enabled`
+   - `last_claimed` (occurrence), `claimed_at` (worker claim time), `outcome`, `missed_count`, `last_unknown` (most recent uncertain occurrence). All timestamps are UTC epoch seconds.
+   - Index `(enabled, next_due)` and unique `(guild_id, slot)` for slots 1–20. A per-guild lock serializes local additions; `db.add_schedule` reserves a free slot across processes. Disabled rows retain their slots.
 
 ## Action System (actions.py)
 
@@ -174,6 +183,26 @@ Handles restrictions on where and who can use commands/triggers:
 - `trigger add` serializes additions per guild and stops at 50 cached triggers. `cog_load` warns once per guild with more than 50 stored rows and never truncates to the limit.
 - Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`, `embedbutton`) are rejected by `!trigger add` and skipped by the message listener
 - Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
+
+### Recurring channel messages
+
+```
+!schedule add #announcements daily 09:00 --offset +02:00 embed Daily news | Check the notice board
+!schedule add #tips every 6h random Tip A | Tip B
+!schedule list
+!schedule remove 12
+/schedule add channel:#announcements cadence:daily when:09:00 action:embed args:Daily news | Check the notice board offset:+02:00
+/schedule add channel:#tips cadence:every when:6h action:random args:Tip A | Tip B
+/schedule list
+/schedule remove id:12
+```
+
+- `admin_only(guild_only=True)` protects every subcommand, including `list`. Even owners manage only the current guild. `KahyaContext` keeps slash replies private.
+- Check the bot's **View Channel**, **Send Messages** and, for embeds, **Embed Links** in a same-guild text channel at creation and execution. Confirm cache misses or permission loss with `guild.fetch_channel` before disabling. Log the reason and display it in `list`. Temporary failures leave future deliveries enabled.
+- Only `reply`, `embed` and `random` pass both allowlist checks. Parse through `ACTIONS` once; run with guild and channel only. `{server}` and `{channel}` work; reject `{user}` and `{username}`. Suppress mentions.
+- Daily `HH:MM` defaults to UTC. Fixed offsets (±14:00 maximum) do not follow daylight saving time. Intervals use `m`, `h` or `d` from 15 minutes to 30 days inclusive and start one interval after creation.
+- `db.claim_schedule` conditionally advances an enabled row by guild, ID and prior due time. Only the winner sends one catch-up for the latest due occurrence. Count older skipped occurrences in `missed_count` for that run and advance to the first future time on the original cadence.
+- Store the result only against that pending occurrence. Discord and the database cannot commit together. After five minutes pending, log **delivery unknown**, retain it in the list even after a later run, and never replay the uncertain occurrence.
 
 ### Security
 - Role permission validation for sensitive actions
