@@ -20,7 +20,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("bot")
 
-EXTENSIONS = ("cogs.admin", "cogs.dynamic", "cogs.triggers", "cogs.utils")
+EXTENSIONS = ("cogs.admin", "cogs.schedules", "cogs.dynamic", "cogs.triggers", "cogs.utils")
 
 PREFIX = os.getenv("BOT_PREFIX", "").strip() or "!"
 DEFAULT_LOG_RETENTION_DAYS = 30

@@ -93,7 +93,7 @@ async def test_sqlite():
         }
         check(
             "schema creates all tables",
-            {"dynamic_commands", "dynamic_triggers", "bot_logs", "bot_admins"} <= tables,
+            {"dynamic_commands", "dynamic_triggers", "bot_logs", "bot_admins", "schedules"} <= tables,
             tables,
         )
         await db.apply_schema()
@@ -442,12 +442,79 @@ async def test_command_ownership():
             await sqlite.close()
 
 
+async def check_schedules(db, check):
+    """Exercise the same writes through each driver, including its schema twice."""
+    import db as backend
+
+    await db.apply_schema()
+    name = db.name
+    sid = await backend.add_schedule(db, 10, 20, 30, "reply", "news", "every", None, 0, 900, 1000)
+    await db.apply_schema()
+    select = "SELECT * FROM schedules WHERE guild_id = $1 AND id = $2"
+    row = await db.fetchrow(select, 10, sid)
+    check(f"{name}: schedule survives schema reapplication",
+          sid == 1 and row["payload"] == "news" and row["next_due"] == 1000)
+    claim = backend.claim_schedule
+    check(f"{name}: no early or cross-guild claim",
+          await claim(db, row, 999) is None and await claim(db, dict(row, guild_id=11), 2801) is None)
+    check(f"{name}: only one worker advances from the original due time",
+          await claim(db, row, 2801) == 2800 and await claim(db, row, 2801) is None)
+    await db.apply_schema()
+    saved = await db.fetchrow(select, 10, sid)
+    check(f"{name}: pending claim and missed count persist",
+          (saved["next_due"], saved["last_claimed"], saved["claimed_at"], saved["outcome"],
+           saved["missed_count"]) == (3700, 2800, 2801, "pending", 2))
+    await db.execute("UPDATE schedules SET enabled = 0, outcome = 'disabled' WHERE id = $1", sid)
+    check(f"{name}: disabled rows cannot be claimed", await claim(db, saved, 3700) is None)
+
+
+async def test_schedules():
+    from db import PostgresDatabase, SQLiteDatabase
+
+    sqlite = await SQLiteDatabase.connect(":memory:")
+    try:
+        await check_schedules(sqlite, check)
+    finally:
+        await sqlite.close()
+
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as store:
+        store.row_factory = sqlite3.Row
+
+        class ScheduleConn:
+            async def execute(self, sql):
+                # Evaluate the actual schedules DDL, omitting unrelated PG-only types.
+                ddl = sql[sql.index("CREATE TABLE IF NOT EXISTS schedules "):]
+                store.executescript(ddl.replace("BIGSERIAL", "INTEGER"))
+
+        class SchedulePool(FakePgPool):
+            def query(self, sql, args):
+                return store.execute(sql.replace("$", "?"), args)
+
+            async def fetch(self, sql, *args):
+                return self.query(sql, args).fetchall()
+
+            async def fetchval(self, sql, *args):
+                row = self.query(sql, args).fetchone()
+                return row[0] if row else None
+
+            async def fetchrow(self, sql, *args):
+                return self.query(sql, args).fetchone()
+
+            async def execute(self, sql, *args):
+                return f"UPDATE {self.query(sql, args).rowcount}"
+
+        pool = SchedulePool()
+        pool.conn = ScheduleConn()
+        await check_schedules(PostgresDatabase(pool), check)
+
+
 async def main():
     try:
         await test_sqlite()
         await test_unknown_backend()
         await test_postgres_wrapper()
         await test_command_ownership()
+        await test_schedules()
     finally:
         for key in ("DB_TYPE", "SQLITE_PATH"):
             os.environ.pop(key, None)

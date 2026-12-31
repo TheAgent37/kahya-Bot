@@ -7,6 +7,7 @@ A self-hosted Discord bot built with `discord.py` that lets the bot owner and bo
 - **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot. Run supported actions with `/run`.
 - **Slash commands** — use Discord's command picker for bot administration, command and trigger management, and utilities.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
+- **Scheduled messages** — post daily announcements or recurring reminders in a server text channel.
 - **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **User-based bot administration** — the bot owner(s) and users in the bot-wide `bot_admins` table manage content. No server permission is required, and Discord's Administrator permission alone grants no bot admin access.
@@ -31,6 +32,7 @@ schema_mysql.sql  MySQL/MariaDB schema (JSON list columns, InnoDB, utf8mb4)
 cogs/
   admin.py        !admin add/remove/list — manages bot admins
   dynamic.py      command add/remove/list/actions, /run, and persistent button clicks
+  schedules.py    schedule add/list/remove and recurring channel delivery
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
   utils.py        !ping, !botinfo, !clear
 tests/
@@ -41,11 +43,13 @@ tests/
   test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
   test_help.py       embed-based help command and category dropdown tests
   test_slash.py      slash invocation, autocomplete, and sync tests with mocked Discord and DB
+  test_schedules.py  schedule commands, timing, and delivery recovery with a controlled clock
 ```
 
-At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. PostgreSQL fails immediately without any connection attempts if `DB_HOST` is missing or blank. Each cog restores its state from the database:
+At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the five cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. PostgreSQL fails immediately without any connection attempts if `DB_HOST` is missing or blank. Each cog restores its state from the database:
 
 - **Admin** caches the `bot_admins` table in memory.
+- **Schedules** waits for Discord readiness and checks for due posts every 30 seconds.
 - **Dynamic** reads all `dynamic_commands` and registers each one as a real `discord.py` command.
 - **Triggers** reads all `dynamic_triggers`, compiles regex/word matchers, and caches them per guild.
 
@@ -54,7 +58,7 @@ At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postg
 There are three levels:
 
 1. **Bot owner** — user IDs listed in `OWNER_IDS`. When empty, ownership defaults to the Discord application owner or, for team-owned applications, only team admins and developers. Can do everything, including `!admin add/remove`.
-2. **Bot admins** — users stored in `bot_admins` (managed with `!admin add`). Can manage commands, triggers, and run `!clear`.
+2. **Bot admins** — users stored in `bot_admins` (managed with `!admin add`). Can manage commands, triggers and schedules, and run `!clear`.
 3. **Everyone** — can run custom commands within their scope, use `!ping`, `!botinfo`, `!command list`, `!command actions`, `!trigger` (usage), and `!trigger list`.
 
 For commands protected by `checks.admin_only`, users without bot admin access get no prefix reply. Listed admins trying owner-only commands get `Only the bot owner can use this command.` The separate `!sync` owner check gives that reply to any non-owner. Slash invocations tell the user privately when they lack access. Outside the allowed server or channel, prefix commands are silent and button clicks get a private explanation. A missing required role produces a short message.
@@ -192,6 +196,33 @@ Example:
 !trigger add regex "^(hi|hey)$" random Hello | Howdy
 ```
 
+### Scheduled channel messages
+
+Bot admins and owners can add, list and remove schedules **only in the current server**. Choose a text channel where the bot has **View Channel** and **Send Messages**. Embeds also require **Embed Links**. Slash management replies are private; the scheduled post goes to the selected channel.
+
+```
+!schedule add #announcements daily 09:00 embed Daily news | Check the notice board
+!schedule add #announcements daily 09:00 --offset +02:00 reply Welcome to {server}!
+!schedule add #tips every 6h random Tip A | Tip B
+!schedule list
+!schedule remove 12
+
+/schedule add channel:#announcements cadence:daily when:09:00 action:embed args:Daily news | Check the notice board
+/schedule add channel:#announcements cadence:daily when:09:00 action:reply args:Welcome to {server}! offset:+02:00
+/schedule add channel:#tips cadence:every when:6h action:random args:Tip A | Tip B
+/schedule list
+/schedule remove id:12
+```
+
+- Select the channel mention in Discord. Only `reply`, `embed` and `random` are allowed. Use `{server}` and `{channel}`; schedules have no invoking member, so `{user}` and `{username}` are rejected. Mentions never ping.
+- `daily` uses a 24-hour `HH:MM` time in UTC by default. An optional fixed offset from `-14:00` to `+14:00` **does not follow daylight saving time**. For example, `09:00` at `+02:00` always runs at `07:00` UTC. Confirmations and lists show the offset and the next run using Discord's local timestamp display.
+- `every` takes a whole number of minutes (`m`), hours (`h`) or days (`d`), from `15m` to `30d` inclusive. The first post is due one interval after creation.
+- Each server can have **20 schedules**, including disabled ones. Use `list` to find the ID, destination, action, cadence, next run, status, last outcome and missed count. To change a schedule, remove it and add a new one.
+
+**Recovery:** After downtime the bot attempts **one catch-up** per schedule for the latest due occurrence. `missed` counts older occurrences skipped on that run. The next run stays on the original cadence. For example, if hourly posts were due at 10:00, 11:00 and 12:00 and the bot returns at 12:20, it posts once, reports two missed, and runs again at 13:00.
+
+The bot saves the next due time before sending. If it crashes before saving the result, it cannot tell whether Discord accepted the message. After five minutes pending, the log and list show **delivery unknown**. The bot never retries that occurrence. Temporary network errors, rate limits and server errors leave future runs enabled. Confirmed channel deletion or lost permissions disable the schedule with a warning and a reason in `list`.
+
 ## Slash commands
 
 Invite the bot with the `bot` and `applications.commands` scopes. If sync fails with **Missing Access**, re-invite it with `applications.commands` and retry.
@@ -203,6 +234,7 @@ Invite the bot with the `bot` and `applications.commands` scopes. If sync fails 
 | `/admin add user:`, `/admin remove user:`, `/admin list` | Manage or list bot admins. |
 | `/command add name: action: args:`, `/command remove name:`, `/command list`, `/command actions` | Manage and list custom commands and available actions. `/command list` accepts an optional `target` filter. |
 | `/trigger add match: pattern: action: args:`, `/trigger remove trigger_id:`, `/trigger list` | Manage and list message triggers. `/trigger list` accepts an optional `target` filter. |
+| `/schedule add channel: cadence: when: action: args: [offset:]`, `/schedule list`, `/schedule remove id:` | Manage this server's recurring messages. |
 | `/run name:` | Run a custom command in the current server. |
 | `/sync [mode:]` | Publish slash commands globally or publish/clear them in the current server (bot owner only). |
 
@@ -224,7 +256,7 @@ Set `COMMAND_MODE` in the environment or Portainer stack variables and restart t
 | `slash` | Slash commands only. Use startup sync for the first publication; prefix-only commands such as `!help` and actions such as posting `embedbutton` panels are unavailable. |
 | `prefix` | Prefix commands only. Previously published slash commands may still appear in Discord until the bot owner clears those registrations as shown below. |
 
-Automatic message triggers and existing panel buttons work in all three modes.
+Scheduled delivery, automatic message triggers and existing panel buttons work in all three modes.
 
 ### Publishing or clearing slash commands
 
@@ -240,7 +272,7 @@ In `prefix` mode, startup never modifies Discord's slash registrations. When you
 
 In `both` and `slash` modes, startup sync is opt-in. Set `DEV_GUILD_ID` to a test server's ID for guild-only startup sync. With `DEV_GUILD_ID` empty, set `SYNC_ON_START=true` for global startup sync. In `slash` mode, use this to publish `/sync` for the first time or to restore it if you cleared the only copy. Custom command changes are available through `/run` without another sync.
 
-The built-in sync command reserves the name `sync`. Any existing custom command with that name stays in the database and can be re-created under a different name.
+The built-in commands reserve the names `sync` and `schedule`. Existing custom commands with those names stay in the database and can be re-created under different names.
 
 ## Setup
 
@@ -387,6 +419,7 @@ All three schemas define the same tables:
 
 - `dynamic_commands` — custom commands: name, action type, payload, required roles, guild, channels.
 - `dynamic_triggers` — triggers: guild, match type, pattern, action, payload, author, allowed roles/channels, creation time.
+- `schedules` — recurring channel posts, UTC cadence and claim state, most recent outcome and missed count.
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
 
@@ -414,6 +447,7 @@ python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, inc
 python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
 python tests/test_help.py        # embed help command and category dropdown (fake Discord objects)
 python tests/test_slash.py       # slash dispatch, autocomplete, and sync
+python tests/test_schedules.py   # hybrid schedules, delivery and recovery
 ```
 
-All seven print a summary and exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+All eight print a summary and exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.

@@ -14,7 +14,7 @@ import tempfile
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -49,7 +49,7 @@ os.environ.update(
 import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 import bot as botmod  # noqa: E402
-from db import create_database  # noqa: E402
+from db import add_schedule, claim_schedule, create_database  # noqa: E402
 
 
 class FakeChannel(discord.abc.GuildChannel):
@@ -394,6 +394,10 @@ async def main():
         )
 
         # -- persistence across restart
+        sid = await add_schedule(bot.db, G_A, CH_A1, ADMIN, "reply", "Hello {server}",
+                                 "every", None, 0, 900, 900)
+        schedule = "SELECT * FROM schedules WHERE id = $1 AND guild_id = $2"
+        before = await bot.db.fetchrow(schedule, sid, G_A)
         # Insert directly to simulate regexes stored before add-time validation.
         trigger_ids = {}
         for name, match_type, pattern in (
@@ -408,9 +412,23 @@ async def main():
                 "VALUES ($1, $2, $3, 'reply', $4) RETURNING id",
                 G_A, match_type, pattern, name,
             )
-        await bot.db.close()
+        await bot.close()
         with TestCase().assertLogs("bot.triggers", level="WARNING") as startup_logs:
             bot2 = await make_bot(path)
+        await bot2.db.apply_schema()
+        check("restart: schedule persists unchanged", await bot2.db.fetchrow(schedule, sid, G_A) == before)
+        target = MagicMock(spec=discord.TextChannel, id=CH_A1, guild=gA)
+        target.permissions_for.return_value = discord.Permissions(view_channel=True, send_messages=True)
+        target.send = AsyncMock()
+        with patch.object(type(bot2), "guilds", [gA]), patch.object(gA, "get_channel", return_value=target), \
+             patch("cogs.schedules.time", return_value=3642):
+            await bot2.get_cog("Schedules").tick()
+            await bot2.get_cog("Schedules").tick()
+        saved = await bot2.db.fetchrow(schedule, sid, G_A)
+        check("restart: one latest catch-up with no cadence drift",
+              target.send.await_count == 1 and target.send.await_args.args == ("Hello Alpha",)
+              and (saved["last_claimed"], saved["next_due"], saved["missed_count"]) == (3600, 4500, 3))
+        check("restart: stale snapshot cannot reclaim", await claim_schedule(bot2.db, before, 3642) is None)
         slow_id, invalid_id = trigger_ids["slow"], trigger_ids["invalid"]
         for trigger_id, reason in ((slow_id, "regex too slow"), (invalid_id, "invalid regex")):
             check(
@@ -467,7 +485,7 @@ async def main():
             rows == [{"name": "hello"}, {"name": "vault"}],
             rows,
         )
-        await bot2.db.close()
+        await bot2.close()
 
         limit_bot = await make_bot(pathlib.Path(td) / "limits.db")
         try:
