@@ -1,7 +1,9 @@
 from __future__ import annotations  # field `regex` shadows the module inside the class body
 
+import asyncio
 import logging
 import time
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -88,6 +90,7 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._cache: dict[int, list[Trigger]] = {}
+        self._add_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._last_fired: dict[tuple[int, int], float] = {}
 
     # -------------------------------------------------------------- lifecycle
@@ -96,6 +99,9 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
             "SELECT id, guild_id, match_type, pattern, action_type, payload, "
             "required_roles, channel_ids FROM dynamic_triggers ORDER BY id"
         )
+        for guild_id, count in Counter(row["guild_id"] for row in rows).items():
+            if count > MAX_PER_GUILD:
+                logger.warning("Guild %s has %d stored triggers (limit %d)", guild_id, count, MAX_PER_GUILD)
         for row in rows:
             try:
                 trig = Trigger(**dict(row), regex=_compile(row["match_type"], row["pattern"]))
@@ -208,32 +214,32 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
                 allowed_mentions=NO_MENTIONS,
             )
             return
-        if len(self._cache.get(ctx.guild.id, [])) >= MAX_PER_GUILD:
-            await ctx.send(f"This server already has {MAX_PER_GUILD} triggers.")
-            return
         try:
-            scope, args = await scope_from_args(ctx, args, role, channel, server_only)
-            payload = await action_obj.parse(ctx, args)
+            async with self._add_locks[ctx.guild.id]:
+                if len(self._cache.get(ctx.guild.id, [])) >= MAX_PER_GUILD:
+                    raise ActionError(f"This server already has {MAX_PER_GUILD} triggers.")
+                scope, args = await scope_from_args(ctx, args, role, channel, server_only)
+                payload = await action_obj.parse(ctx, args)
+                trig_id = await self.bot.db.fetchval(
+                    """
+                    INSERT INTO dynamic_triggers
+                        (guild_id, match_type, pattern, action_type, payload, created_by,
+                         required_roles, channel_ids)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
+                    """,
+                    ctx.guild.id, match, pattern, action_obj.name, payload, ctx.author.id,
+                    scope.role_ids, scope.channel_ids,
+                )
+                self._cache.setdefault(ctx.guild.id, []).append(
+                    Trigger(
+                        trig_id, ctx.guild.id, match, pattern, action_obj.name, payload,
+                        compiled, scope.role_ids, scope.channel_ids,
+                    )
+                )
         except ActionError as exc:
             await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
             return
 
-        trig_id = await self.bot.db.fetchval(
-            """
-            INSERT INTO dynamic_triggers
-                (guild_id, match_type, pattern, action_type, payload, created_by,
-                 required_roles, channel_ids)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
-            """,
-            ctx.guild.id, match, pattern, action_obj.name, payload, ctx.author.id,
-            scope.role_ids, scope.channel_ids,
-        )
-        self._cache.setdefault(ctx.guild.id, []).append(
-            Trigger(
-                trig_id, ctx.guild.id, match, pattern, action_obj.name, payload,
-                compiled, scope.role_ids, scope.channel_ids,
-            )
-        )
         extra = f" ({scope.summary()})" if scope.summary() else ""
         await ctx.send(f"Trigger `#{trig_id}` added{extra}.")
 
