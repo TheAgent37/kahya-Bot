@@ -19,6 +19,7 @@ from actions import (
 )
 from buttons import CommandButton, InteractionMessage
 from checks import admin_only, is_admin
+from db import save_command
 from errors import OutOfScope
 from scope import (
     channel_allowed,
@@ -389,25 +390,13 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         # always pinned to their server, so they can still edit or remove them later
         # (ownership is decided by guild_id).
         guild_id = ctx.guild.id if (scope.guild_bound or not is_owner) else None
-        await self.bot.db.execute(
-            """
-            INSERT INTO dynamic_commands
-                (name, action_type, reply_text, required_roles, guild_id, channel_ids)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (name) DO UPDATE SET
-                action_type = EXCLUDED.action_type,
-                reply_text = EXCLUDED.reply_text,
-                required_roles = EXCLUDED.required_roles,
-                guild_id = EXCLUDED.guild_id,
-                channel_ids = EXCLUDED.channel_ids
-            """,
-            name,
-            action_obj.name,
-            payload,
-            scope.role_ids,
-            guild_id,
-            scope.channel_ids,
+        saved = await save_command(
+            self.bot.db, name, action_obj.name, payload, scope.role_ids, guild_id,
+            scope.channel_ids, is_owner=is_owner,
         )
+        if not saved:
+            await ctx.send("That name is already used by another server.")
+            return
         self._register(name, guild_id, scope.role_ids, scope.channel_ids)
         extra = f", {scope.summary()}" if scope.summary() else ""
         await ctx.send(f"Command `{self._display_name(ctx, name)}` saved ({action_obj.name}{extra}).")

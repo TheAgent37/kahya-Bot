@@ -107,6 +107,36 @@ _DELETE_RE = re.compile(
 _JSON_COLUMNS = frozenset({"required_roles", "channel_ids"})
 
 
+_COMMAND_INSERT = """
+    INSERT INTO dynamic_commands
+        (name, action_type, reply_text, required_roles, guild_id, channel_ids)
+    VALUES ($1, $2, $3, $4, $5, $6)
+"""
+
+
+async def save_command(
+    db: Database, name: str, action: str, payload: str, roles: list[int],
+    guild_id: int | None, channels: list[int], *, is_owner: bool,
+) -> bool:
+    """Return whether the caller was allowed to insert or replace this command."""
+    args = (name, action, payload, roles, guild_id, channels)
+    if not is_owner and isinstance(db, MySQLDatabase):
+        return await db.save_guild_command(*args)
+
+    sql = _COMMAND_INSERT + """
+        ON CONFLICT (name) DO UPDATE SET
+            action_type = EXCLUDED.action_type,
+            reply_text = EXCLUDED.reply_text,
+            required_roles = EXCLUDED.required_roles,
+            guild_id = EXCLUDED.guild_id,
+            channel_ids = EXCLUDED.channel_ids
+    """
+    if not is_owner:
+        sql += " WHERE dynamic_commands.guild_id = EXCLUDED.guild_id"
+    affected = await db.execute(sql, *args)
+    return is_owner or affected > 0  # MySQL also reports zero for an identical owner save.
+
+
 def _rewrite_on_conflict(sql: str) -> str:
     """Translate PostgreSQL ON CONFLICT clauses to MySQL syntax."""
     match = _ON_CONFLICT_UPDATE_RE.search(sql)
@@ -340,6 +370,35 @@ class MySQLDatabase:
         async with self._cursor() as cur:
             await cur.execute(query, ordered)
             return max(cur.rowcount, 0)
+
+    async def save_guild_command(self, name, action, payload, roles, guild_id, channels) -> bool:
+        # A guild save never changes guild_id. NULL fails every comparison.
+        sql = _COMMAND_INSERT + " ON DUPLICATE KEY UPDATE " + ", ".join(
+            f"{col} = IF(guild_id = VALUES(guild_id), VALUES({col}), {col})"
+            for col in ("action_type", "reply_text", "required_roles", "channel_ids")
+        )
+        query, args = self._prepare(sql, (name, action, payload, roles, guild_id, channels))
+        async with self._pool.acquire() as conn:
+            await conn.begin()
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(query, args)
+                    allowed = True
+                    if cur.rowcount != 2:
+                        # Only a changed update (2) is unambiguous. A no-op can mean
+                        # identical or denied (0, or 1 like an insert with FOUND_ROWS).
+                        # Check while InnoDB still holds the row's exclusive lock.
+                        await cur.execute(
+                            "SELECT guild_id FROM dynamic_commands WHERE name = %s FOR UPDATE",
+                            (name,),
+                        )
+                        row = await cur.fetchone()
+                        allowed = row is not None and row[0] == guild_id
+                await conn.commit()
+                return allowed
+            except BaseException:
+                await conn.rollback()
+                raise
 
     async def fetch(self, sql: str, *args: Any) -> list[dict]:
         query, ordered = self._prepare(sql, args)
