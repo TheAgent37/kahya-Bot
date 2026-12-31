@@ -557,8 +557,8 @@ def describe_actions(*, slash: bool = False) -> str:
     else:
         lines.append(
             "Restrictions go right after the action name and can be combined: "
-            "`--role @Role` (any one role is enough), `--channel #channel`, `--server`. "
+            '`--role "VIP"` (any one role is enough), `--channel "general"`, `--server`. '
             "Any restriction also limits the command to the server it was added in. "
-            "Use a mention or ID, or quotes for names with spaces."
+            "Use a mention or numeric ID, or quote every name, even a single word."
         )
     return "\n".join(lines)

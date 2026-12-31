@@ -341,7 +341,7 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         """Manage custom commands."""
         p = ctx.clean_prefix
         await ctx.send(
-            f"Usage: `{p}command add <name> <action> [--role @Role] [--channel #chan] [--server] <args>` | "
+            f'Usage: `{p}command add <name> <action> [--role "VIP"] [--channel "general"] [--server] <args>` | '
             f"`{p}command remove <name>` | `{p}command list [server/role/channel id]` | "
             f"`{p}command actions`"
         )

@@ -163,7 +163,7 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
         """Manage message triggers."""
         p = ctx.clean_prefix
         await ctx.send(
-            f"Usage: `{p}trigger add <match> <pattern> <action> [--role @Role] [--channel #chan] <args>` | "
+            f'Usage: `{p}trigger add <match> <pattern> <action> [--role "VIP"] [--channel "general"] <args>` | '
             f"`{p}trigger remove <id>` | `{p}trigger list [server/role/channel id]`\n"
             f"Match types: {', '.join(f'`{m}`' for m in MATCH_TYPES)}. "
             f'Quote patterns with spaces: `{p}trigger add word "good morning" reply Hi {{user}}!`\n'
