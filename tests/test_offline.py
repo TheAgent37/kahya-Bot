@@ -136,7 +136,7 @@ class FakePool:
         raise AssertionError("unhandled fetch: " + s)
     async def fetchrow(self, sql, *a):
         s = self._n(sql)
-        if s.startswith("SELECT action_type, reply_text FROM dynamic_commands WHERE name"):
+        if s.startswith("SELECT action_type, reply_text, guild_id, required_roles, channel_ids FROM dynamic_commands WHERE name"):
             return self.cmds.get(a[0])
         if s == "SELECT guild_id FROM dynamic_commands WHERE name = $1":
             row = self.cmds.get(a[0])

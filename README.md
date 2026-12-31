@@ -7,7 +7,7 @@ A self-hosted Discord bot built with `discord.py` that lets the bot owner and bo
 - **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot. Run supported actions with `/run`.
 - **Slash commands** — use Discord's command picker for bot administration, command and trigger management, and utilities.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
-- **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
+- **Eleven action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`, `panel`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **User-based bot administration** — the bot owner(s) and users in the bot-wide `bot_admins` table manage content. No server permission is required, and Discord's Administrator permission alone grants no bot admin access.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
@@ -20,7 +20,7 @@ A self-hosted Discord bot built with `discord.py` that lets the bot owner and bo
 bot.py            Entry point: bot class, extension loading, logging, error handling
 db.py             Database layer: PostgreSQL, MySQL, and SQLite backends behind one async interface
 actions.py        Action types: parse arguments at creation time, execute against a message later
-buttons.py        Persistent embed-button item and interaction adapter for running actions on click
+buttons.py        Persistent buttons, single-choice menus and interaction adapter
 help.py           Embed-based !help command and category dropdown
 scope.py          --role / --channel / --server flag parsing and list-filter helpers
 checks.py         admin_only() authorization / permission check
@@ -30,7 +30,7 @@ schema_sqlite.sql SQLite schema (JSON list columns, INTEGER PRIMARY KEY)
 schema_mysql.sql  MySQL/MariaDB schema (JSON list columns, InnoDB, utf8mb4)
 cogs/
   admin.py        !admin add/remove/list — manages bot admins
-  dynamic.py      command add/remove/list/actions, /run, and persistent button clicks
+  dynamic.py      command add/remove/list/actions, /run, /panel post and component interactions
   triggers.py     !trigger add/remove/list — message listeners with match cache and cooldown
   utils.py        !ping, !botinfo, !clear
 tests/
@@ -38,7 +38,7 @@ tests/
   test_db.py         Backend and ownership tests: real SQLite file + fake PostgreSQL/MySQL drivers
   test_mysql.py      MySQL backend tests with a fake aiomysql driver
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
-  test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
+  test_buttons.py    role actions, persistent buttons and menus (real SQLite file)
   test_help.py       embed-based help command and category dropdown tests
   test_slash.py      slash invocation, autocomplete, and sync tests with mocked Discord and DB
 ```
@@ -55,7 +55,7 @@ There are three levels:
 
 1. **Bot owner** — user IDs listed in `OWNER_IDS`. When empty, ownership defaults to the Discord application owner or, for team-owned applications, only team admins and developers. Can do everything, including `!admin add/remove`.
 2. **Bot admins** — users stored in `bot_admins` (managed with `!admin add`). Can manage commands, triggers, and run `!clear`.
-3. **Everyone** — can run custom commands within their scope, use `!ping`, `!botinfo`, `!command list`, `!command actions`, `!trigger` (usage), and `!trigger list`.
+3. **Everyone** — can use posted controls and run custom commands within their scope (publishing a `panel` requires bot admin access), use `!ping`, `!botinfo`, `!command list`, `!command actions`, `!trigger` (usage), and `!trigger list`.
 
 For commands protected by `checks.admin_only`, users without bot admin access get no prefix reply. Listed admins trying owner-only commands get `Only the bot owner can use this command.` The separate `!sync` owner check gives that reply to any non-owner. Slash invocations tell the user privately when they lack access. Outside the allowed server or channel, prefix commands are silent and button clicks get a private explanation. A missing required role produces a short message.
 
@@ -75,10 +75,11 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `role` | `role <@role \| name \| id>` | Toggles a role on the invoking user. Server-only. |
 | `giverole` | `giverole <@role \| name \| id>` | Gives a role to the invoking user and never removes it. Same permission checks as `role`. Server-only. |
 | `embedbutton` | `embedbutton <command> \| <button label> \| <title> \| <description>` | Posts an embed with one persistent button that runs an allowed command as the person who presses it. Commands only. Label 1–80 chars; title optional (max 256); description required (max 2000) and may contain `\|`. |
+| `panel` | `panel <buttons or select> \| <title> \| <description> \| <target>:<label> \| ...` | Bot admins post an embed with 1–25 persistent buttons or a single-choice menu. Commands only. See [Multi-button panels and menus](#multi-button-panels-and-menus). |
 
 Text payloads are limited to 2000 characters. The bot-wide default is `allowed_mentions=none` so user input cannot ping anyone.
 
-Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, and `embedbutton` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. `dmrole` starts its action cooldown only when it attempts to send DMs. Repeating the same custom prefix command or button within 3 seconds hits the per-user throttle first (`Slow down. Try again in …s.` or `Slow down a little.`). If the action cooldown is still active after that, the reply is `Try again in Ns.` Button clicks and `/run` share cooldowns per target command.
+Actions with side effects have a per-user cooldown: `dm` is limited to once per 30 seconds, `role`, `giverole`, `embedbutton` and `panel` to once per 10 seconds, and `dmusers`/`dmrole` to once per 120 seconds. `dmrole` starts its action cooldown only when it attempts to send DMs. Repeating the same custom prefix command or button within 3 seconds hits the per-user throttle first (`Slow down. Try again in …s.` or `Slow down a little.`). If the action cooldown is still active after that, the reply is `Try again in Ns.` Button clicks, menu selections and `/run` share cooldowns per target command.
 
 Cooldowns are best-effort, in memory, and reset on restart. At capacity, the action and button maps prune stale entries and clear if still full, which can end some cooldowns early. The trigger map clears when it exceeds 2,000 entries.
 
@@ -103,7 +104,7 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 ```
 
 - Allowed target actions: `reply`, `embed`, `dm`, `random`, `role`, `giverole`.
-- `react`, `dmusers`, `dmrole`, and `embedbutton` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). `embedbutton` cannot be used in triggers.
+- `react`, `dmusers`, `dmrole`, `embedbutton` and `panel` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). Neither panel action can be used in triggers.
 - The command runs as the presser. The identity comes from the Discord interaction itself; no user ID is passed or parsed, and the panel creator's identity or permissions are never used.
 - Interaction replies are ephemeral (visible only to the presser). A successful `dm` sends a normal DM to the presser, then an ephemeral `Done.`
 - The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). If the role is missing, the presser sees `That role no longer exists.` If it has dangerous permissions or is no longer assignable, the presser sees `I can't assign that role.` Both checks happen before any attempt to change the role. `role` toggles the role, while `giverole` only adds it if the presser does not already have it. If Discord returns `discord.Forbidden` when the bot tries to change the role, the presser sees `I don't have permission to change that role.` When the command is created, the check is stricter: `@everyone`, managed roles, roles with moderation/admin permissions, and roles at or above the bot's top role are refused (the last with `That role is above my highest role, so I can't assign it.`).
@@ -111,6 +112,31 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 - While either command is missing or the panel is no longer an `embedbutton`, clicks return `This button is no longer available.` The panel message stays unchanged. Reusing the target name for an allowed action lets old buttons run the new command if the presser passes both scope checks.
 - On every click, the presser must pass both the panel command's scope and the target command's scope (`--role`, `--channel`, `--server`). The panel scope is checked first.
 - No database schema, environment variable, or dependency changes are needed.
+
+### Multi-button panels and menus
+
+Create the roles `News` and `Verified` below the bot's highest role. Give the bot Manage Roles, View Channel, Send Messages and Embed Links. As the bot owner or a bot admin, create the targets, then create and post a panel:
+
+```text
+!command add news role --server News
+!command add verified giverole --server Verified
+!command add topics panel --server buttons | Topics | Choose a role | news:News | verified:Verify
+!topics
+```
+
+For a single-choice menu using the same targets, use Discord's slash options:
+
+```text
+/command add name:picker action:panel server_only:true args:select | Topics | Choose a role | news:News | verified:Verify
+/panel post name:picker
+```
+
+Both creation forms accept `buttons` or `select`. The slash equivalent of the first target is `/command add name:news action:role server_only:true args:News`. Sync the updated slash commands once. Bot admins can publish either mode in a server with the custom prefix command or `/panel post`, subject to the panel's scope. The embed is public in that channel; the slash confirmation or error is private. Both publishing paths share a 10-second cooldown per publisher.
+
+- Use 1–25 distinct command names in display order. Buttons fill up to five rows of five (labels 1–80 characters). A menu takes one row (labels 1–100) and runs exactly one target per selection. It does not remove other roles. **News** toggles; **Verify** only grants.
+- Leave the title field empty for no title (maximum 256 characters). The description is required (maximum 2,000). Use `\|` for a literal pipe and `news:News: weekly` for the label `News: weekly`. Discord's own input length limits still apply.
+- The same six target actions and role safety checks as `embedbutton` apply. On every interaction, Kahya checks the member against the panel scope first, then the current target scope. Replies and failures are private; `dm` messages go to that member. Removed or unsupported targets cannot run.
+- **Repost after every panel edit**, including scope changes. Saving the panel again invalidates all earlier copies, even if only the order changed. Delete old messages manually. Restarting the bot preserves valid controls. Editing just a target updates its behavior by name without requiring a repost.
 
 ### Scope restrictions
 
@@ -183,7 +209,7 @@ Patterns are limited to 100 characters. Limits and behavior:
 - Adds are serialized per server and stop at 50 loaded triggers. Loading warns once per server with more than 50 stored triggers and never truncates the list to the limit.
 - Only the first matching trigger fires per message.
 - Messages that are real commands (e.g. `!ping`) do not fire triggers.
-- The `dmusers`, `dmrole`, and `embedbutton` actions cannot be attached to triggers.
+- The `dmusers`, `dmrole`, `embedbutton` and `panel` actions cannot be attached to triggers.
 
 Example:
 
@@ -204,6 +230,7 @@ Invite the bot with the `bot` and `applications.commands` scopes. If sync fails 
 | `/command add name: action: args:`, `/command remove name:`, `/command list`, `/command actions` | Manage and list custom commands and available actions. `/command list` accepts an optional `target` filter. |
 | `/trigger add match: pattern: action: args:`, `/trigger remove trigger_id:`, `/trigger list` | Manage and list message triggers. `/trigger list` accepts an optional `target` filter. |
 | `/run name:` | Run a custom command in the current server. |
+| `/panel post name:` | Publish a `panel` command in this channel and confirm privately (bot admin, server-only). |
 | `/sync [mode:]` | Publish slash commands globally or publish/clear them in the current server (bot owner only). |
 
 Slash replies are private. Slash management uses the same bot-owner and bot-admin rules as prefix management.
@@ -212,7 +239,7 @@ For `/command add` and `/trigger add`, use the `role`, `channel`, and `server_on
 
 When creating a `react` action through slash commands, Kahya checks emoji syntax at setup. Discord checks whether the emoji can be used when the action reacts to a real message.
 
-`/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons. The supported actions are `reply`, `embed`, `dm`, `random`, `role`, and `giverole`. Use the prefix for `react`, `dmusers`, `dmrole`, and `embedbutton`.
+`/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons and menus. The supported actions are `reply`, `embed`, `dm`, `random`, `role`, and `giverole`. Use the prefix for `react`, `dmusers`, `dmrole`, and `embedbutton`. Use `/panel post` for `panel`.
 
 ### Choosing a command mode
 
@@ -224,7 +251,7 @@ Set `COMMAND_MODE` in the environment or Portainer stack variables and restart t
 | `slash` | Slash commands only. Use startup sync for the first publication; prefix-only commands such as `!help` and actions such as posting `embedbutton` panels are unavailable. |
 | `prefix` | Prefix commands only. Previously published slash commands may still appear in Discord until the bot owner clears those registrations as shown below. |
 
-Automatic message triggers and existing panel buttons work in all three modes.
+Automatic message triggers, existing buttons and menus work in all three modes.
 
 ### Publishing or clearing slash commands
 
@@ -394,7 +421,7 @@ Cogs use the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `
 
 ## Logging & errors
 
-- `on_command` logs prefix and hybrid invocations to `bot_logs` as `INFO` before checks. Successful buttons and `/run` log `INFO` as `button:<name>` and `run:<name>`.
+- `on_command` logs prefix and hybrid invocations to `bot_logs` as `INFO` before checks. Successful buttons and menu selections log `INFO` as `button:<name>`; `/run` and `/panel post` log `run:<name>` and `panel post`.
 - A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
 - Denied bot-admin checks log `WARNING`. Non-admins get no prefix reply; slash denials are private. A failed owner check logs `WARNING` and replies `Only the bot owner can use this command.`
 - Framework errors (bad arguments, command cooldowns, missing permissions) log `WARNING` and get a short reply. Validation handled inside cogs and `ActionError` caught by a custom prefix command (including action cooldowns) add no warning. Button and `/run` action errors log `WARNING` and reply privately.
@@ -411,7 +438,7 @@ python tests/test_offline.py     # cogs with fake Discord objects + in-memory fa
 python tests/test_db.py          # backend layer and command ownership: SQLite + fake PostgreSQL/MySQL drivers
 python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
-python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
+python tests/test_buttons.py     # role actions, persistent buttons and menus (real SQLite file)
 python tests/test_help.py        # embed help command and category dropdown (fake Discord objects)
 python tests/test_slash.py       # slash dispatch, autocomplete, and sync
 ```

@@ -14,7 +14,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ├── schema_mysql.sql        # MySQL/MariaDB schema
 ├── schema_sqlite.sql       # SQLite schema
 ├── actions.py              # Action types for commands/triggers
-├── buttons.py              # Persistent embed-button item and interaction adapter
+├── buttons.py              # Persistent buttons, single-choice menus and interaction adapter
 ├── help.py                 # Embed-based help command and category dropdown
 ├── checks.py               # Authorization and access control
 ├── errors.py               # Custom exceptions
@@ -22,7 +22,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ├── cogs/                   # Discord command extensions
 │   ├── __init__.py        # Package marker
 │   ├── admin.py           # Hybrid admin management commands
-│   ├── dynamic.py         # Custom commands, hybrid management, /run
+│   ├── dynamic.py         # Custom commands, hybrid management, /run and /panel post
 │   ├── triggers.py        # Message triggers and hybrid management
 │   └── utils.py           # Hybrid utilities
 ├── tests/                  # Offline test scripts
@@ -30,7 +30,7 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 │   ├── test_db.py         # SQLite and fake PostgreSQL/MySQL drivers
 │   ├── test_mysql.py      # MySQL SQL translation and driver tests
 │   ├── test_sqlite_e2e.py # SQLite cog and restart tests
-│   ├── test_buttons.py    # Persistent buttons and role actions
+│   ├── test_buttons.py    # Persistent buttons, menus and role actions
 │   ├── test_help.py       # Embed help and category dropdown
 │   └── test_slash.py      # Slash dispatch, autocomplete, and sync
 ├── .github/workflows/      # CI and image publishing
@@ -71,8 +71,9 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Supports multiple action types via factory pattern
    - Provides hybrid `command add`, `command remove`, `command list`, and `command actions`.
    - Shares role/channel/server checks across prefix commands, button clicks, and `/run`.
-   - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`. The button ID is `kahya:eb:<target>:<panel>`.
-   - Button clicks and `/run` defer ephemerally and run the target action as the invoker through `buttons.InteractionMessage`. Both check the target's scope and the `BUTTON_ACTIONS` whitelist. Button clicks also require the panel command to still be an `embedbutton` and check its scope before the target's. Successful runs log `button:<name>` or `run:<name>`.
+   - Registers `CommandButton` (`kahya:eb:<target>:<panel>`), `PanelButton` (`kahya:pb:<panel>:<revision>:<index>`) and `PanelSelect` (`kahya:ps:<panel>:<revision>`) in `cog_load` and removes them in `cog_unload`. New IDs are checked against Discord's 100-character limit. Select values are decimal indices.
+   - `handle_panel` defers privately, checks the current panel scope and validates the saved mode, revision and one in-range index before resolving a target. Legacy buttons still require an `embedbutton` row. `_run_interaction` checks the target scope after the panel's, enforces `button_allowed` (`BUTTON_ACTIONS`) and runs as the invoker through `InteractionMessage`. Buttons and menus log `button:<name>`; `/run` logs `run:<name>`.
+   - Only bot admins in scope can publish a `panel` in a guild. The prefix command and slash-only `/panel post name:` share `_post_panel` and send a public embed to the checked channel. Slash acknowledgements are private. The slash group leaves the prefix name `panel` free.
    - `/run` autocomplete queries global and current-server commands by name prefix and returns at most 25 scope- and whitelist-filtered results.
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  
@@ -133,7 +134,18 @@ Actions define what happens when commands or triggers are executed:
 - **GiveRoleAction**: Give a non-privileged role to the user and never remove it; shares role validation with `RoleAction` and re-checks dangerous permissions and assignability at run time
 - **EmbedButtonAction**: Post an embed with one persistent button that runs an allowed target command as the presser; allowed targets are `reply`, `embed`, `dm`, `random`, `role`, `giverole` (commands only)
 
-Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message. `embedbutton` also sets `allow_in_triggers = False`.
+- **PanelAction**: `panel <buttons|select> | <title> | <description> | <target>:<label> | ...`. Both creation forms accept either mode. Use `\|` for a pipe; split each option at its first colon. Title optional (max 256), description required (max 2,000), 1–25 distinct targets from the `embedbutton` whitelist. Buttons fill up to five rows of five with 1–80 character labels. One menu row accepts exactly one selection with 1–100 character labels.
+
+```text
+!command add topics panel --server buttons | Topics | Choose a role | news:News | verified:Verify
+!topics
+/command add name:picker action:panel server_only:true args:select | Topics | Choose a role | news:News | verified:Verify
+/panel post name:picker
+```
+
+`Panel` validates version 1 JSON in `dynamic_commands.reply_text` on save and load: mode, title, description, ordered target/label pairs and a fresh 16-character revision. Repost after every save; previous messages stay visible but stale controls fail privately. No per-message registry, schema change or new configuration. Both panel actions are excluded from triggers, `/run` and nesting.
+
+Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message.
 
 ## Authorization System (checks.py)
 
@@ -162,7 +174,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Implements scope validation during command execution  
 - Non-owner bot admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
 - Commands added by non-owner admins are always stored with their server's `guild_id`; only the bot owner can create a global (`guild_id` NULL) command
-- The 3-second per-user, per-command throttle runs first for custom prefix commands (`Slow down. Try again in …s.`) and buttons or `/run` (`Slow down a little.`). The longer per-user cooldowns for `dm`, `dmusers`, `dmrole`, `role`, `giverole`, and `embedbutton` (`ACTION_COOLDOWNS` in `actions.py`: 30 s, 120 s, 120 s, 10 s, 10 s, 10 s) return `Try again in Ns.` Buttons and `/run` share cooldowns per target.
+- A 3-second per-user, per-command throttle applies to custom prefix commands (`Slow down. Try again in …s.`) and buttons, menus or `/run` (`Slow down a little.`). `ACTION_COOLDOWNS` in `actions.py` limits `dm` to 30 s, `dmusers`/`dmrole` to 120 s and `role`/`giverole`/`embedbutton`/`panel` to 10 s per user (`Try again in Ns.`). Buttons, menus and `/run` share cooldowns per target. Prefix and slash `panel` posts share a publishing cooldown.
 - Cooldowns are best-effort, in memory, and reset on restart. At capacity the action and button maps prune stale entries and clear if still full, so some windows can end early.
 
 ### Trigger Matching
@@ -172,7 +184,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
 - Per-trigger per-channel cooldown (5 seconds); the map clears when it exceeds 2,000 entries
 - `trigger add` serializes additions per guild and stops at 50 cached triggers. `cog_load` warns once per guild with more than 50 stored rows and never truncates to the limit.
-- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`, `embedbutton`) are rejected by `!trigger add` and skipped by the message listener
+- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`, `embedbutton`, `panel`) are rejected by `!trigger add` and skipped by the message listener
 - Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
 
 ### Security
