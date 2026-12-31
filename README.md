@@ -7,7 +7,7 @@ A self-hosted Discord bot built with `discord.py` that lets the bot owner and bo
 - **Dynamic commands** — create commands like `!hello`, `!rules`, or `!vip` without restarting the bot. Run supported actions with `/run`.
 - **Slash commands** — use Discord's command picker for bot administration, command and trigger management, and utilities.
 - **Message triggers** — auto-respond to message content (no prefix), matched by substring, whole word, exact text, prefix, or regex.
-- **Ten action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`.
+- **Eleven action types** — `reply`, `embed`, `dm`, `dmusers`, `dmrole`, `react`, `random`, `role` toggle, `giverole`, `embedbutton`, `sequence`.
 - **Scoped access** — restrict a command or trigger to specific roles, channels, or an entire server.
 - **User-based bot administration** — the bot owner(s) and users in the bot-wide `bot_admins` table manage content. No server permission is required, and Discord's Administrator permission alone grants no bot admin access.
 - **Logging** — command usage and errors are recorded in the `bot_logs` table.
@@ -75,6 +75,7 @@ Actions are shared by dynamic commands and triggers. Each validates its argument
 | `role` | `role <@role \| name \| id>` | Toggles a role on the invoking user. Server-only. |
 | `giverole` | `giverole <@role \| name \| id>` | Gives a role to the invoking user and never removes it. Same permission checks as `role`. Server-only. |
 | `embedbutton` | `embedbutton <command> \| <button label> \| <title> \| <description>` | Posts an embed with one persistent button that runs an allowed command as the person who presses it. Commands only. Label 1–80 chars; title optional (max 256); description required (max 2000) and may contain `\|`. |
+| `sequence` | `sequence <action> <args> ; <action> <args> ...` | Run 2–5 steps in order. Stops at the first error or cooldown. |
 
 Text payloads are limited to 2000 characters. The bot-wide default is `allowed_mentions=none` so user input cannot ping anyone.
 
@@ -92,6 +93,28 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 - roles with any of: Administrator, Manage Server, Manage Roles, Manage Channels, Manage Messages, Manage Webhooks, Manage Threads, Manage Nicknames, Manage Expressions, Manage Events, View Audit Log, Kick Members, Ban Members, Moderate Members, Mute Members, Deafen Members, Move Members, Mention Everyone,
 - roles at or above the bot's own top role.
 
+### Sequences
+
+For example, create a non-privileged `Verified` role below the bot's highest role and give the bot Manage Roles. Use either form to create the same server-only command:
+
+```text
+!command add verify sequence --server giverole Verified ; dm Welcome {username} ; reply Done
+/command add name:verify action:sequence server_only:true args:giverole Verified ; dm Welcome {username} ; reply Done
+```
+
+Run `!verify`, use `/run name:verify`, or target `verify` from an `embedbutton`. Each step runs as the caller. The role confirmation and final reply are private for `/run` and buttons; the welcome message goes to the caller's DMs. After upgrading, sync the updated slash choices once (`!sync guild` for a test server).
+
+- Put scope flags immediately after `sequence`, or use slash scope options. They apply to the whole command or trigger.
+- Use 2–5 nonempty steps and at most 2,000 characters for the sequence arguments. Separate steps with `;`, write `\;` for a literal semicolon and `\\` for a literal backslash. Pipes still separate embed fields or random choices.
+- Use `reply`, `embed`, `random`, `dm`, `role` or `giverole`. Prefix commands and message triggers can also run `react`. A sequence containing `react` is excluded from `/run` and buttons, even when the reaction comes last. Emoji syntax is checked at creation; Discord checks availability when the reaction runs.
+- Bulk DMs, panels, nested sequences and calls to other commands are disallowed. Every step must validate before saving. A rejected edit leaves the old command and scope intact.
+- The command or trigger throttle applies once. Each step keeps its usual action cooldown, so two consecutive `dm` steps hit the cooldown on step 2. If a step fails, Kahya reports the step and how far it got, skips the rest and never retries automatically. Completed effects stay in place: if the welcome DM fails, the member keeps `Verified` and `Done` is skipped.
+
+```text
+!command add tip sequence --server embed Tip | Read this\; it matters ; random Heads | Tails
+!trigger add exact ready sequence react ✅ ; reply Welcome {username}!
+```
+
 ### Button panels
 
 `embedbutton` posts an embed with one persistent button. When someone presses it, the bot runs the named custom command as the person who pressed it. The target and panel command names are stored in the button's `custom_id`, so panels keep working after restarts and need no extra database state.
@@ -102,10 +125,10 @@ Supported placeholders in text payloads: `{user}` (mention), `{username}` (displ
 !panel
 ```
 
-- Allowed target actions: `reply`, `embed`, `dm`, `random`, `role`, `giverole`.
+- Allowed target actions: `reply`, `embed`, `dm`, `random`, `role`, `giverole`, or a `sequence` made entirely of those actions.
 - `react`, `dmusers`, `dmrole`, and `embedbutton` are rejected as targets (`react` needs a message; bulk DMs must not be one click away for everyone; no recursive panels). `embedbutton` cannot be used in triggers.
 - The command runs as the presser. The identity comes from the Discord interaction itself; no user ID is passed or parsed, and the panel creator's identity or permissions are never used.
-- Interaction replies are ephemeral (visible only to the presser). A successful `dm` sends a normal DM to the presser, then an ephemeral `Done.`
+- Interaction replies are ephemeral (visible only to the presser). A successful standalone `dm` sends a normal DM to the presser, then an ephemeral `Done.`
 - The target command's scope (`--role`, `--channel`, `--server`) is re-checked for the presser on every click. Both `role` and `giverole` also re-check on every click that the role still exists, has no dangerous permissions, and is still assignable (`Role.is_assignable()`: not `@everyone`, not integration-managed, and below the bot's top role unless the bot owns the server). If the role is missing, the presser sees `That role no longer exists.` If it has dangerous permissions or is no longer assignable, the presser sees `I can't assign that role.` Both checks happen before any attempt to change the role. `role` toggles the role, while `giverole` only adds it if the presser does not already have it. If Discord returns `discord.Forbidden` when the bot tries to change the role, the presser sees `I don't have permission to change that role.` When the command is created, the check is stricter: `@everyone`, managed roles, roles with moderation/admin permissions, and roles at or above the bot's top role are refused (the last with `That role is above my highest role, so I can't assign it.`).
 - Label: 1–80 characters. Title: optional, max 256 characters. Description: required, max 2000 characters; it may contain `|`.
 - While either command is missing or the panel is no longer an `embedbutton`, clicks return `This button is no longer available.` The panel message stays unchanged. Reusing the target name for an allowed action lets old buttons run the new command if the presser passes both scope checks.
@@ -212,7 +235,7 @@ For `/command add` and `/trigger add`, use the `role`, `channel`, and `server_on
 
 When creating a `react` action through slash commands, Kahya checks emoji syntax at setup. Discord checks whether the emoji can be used when the action reacts to a real message.
 
-`/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons. The supported actions are `reply`, `embed`, `dm`, `random`, `role`, and `giverole`. Use the prefix for `react`, `dmusers`, `dmrole`, and `embedbutton`.
+`/run` suggests up to 25 matching global or current-server commands, filtered by the caller's roles and channel. It checks scope and the action again when invoked and shares the per-user, per-command cooldowns with persistent buttons. It supports `reply`, `embed`, `dm`, `random`, `role`, `giverole` and [sequences](#sequences) made entirely of those actions. Use the prefix for `react`, sequences containing `react`, `dmusers`, `dmrole`, and `embedbutton`.
 
 ### Choosing a command mode
 
@@ -397,8 +420,9 @@ Cogs use the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `
 - `on_command` logs prefix and hybrid invocations to `bot_logs` as `INFO` before checks. Successful buttons and `/run` log `INFO` as `button:<name>` and `run:<name>`.
 - A daily task deletes `bot_logs` rows older than `LOG_RETENTION_DAYS` (default 30; set `0` to keep them forever). Purge failures are logged and never stop the bot.
 - Denied bot-admin checks log `WARNING`. Non-admins get no prefix reply; slash denials are private. A failed owner check logs `WARNING` and replies `Only the bot owner can use this command.`
-- Framework errors (bad arguments, command cooldowns, missing permissions) log `WARNING` and get a short reply. Validation handled inside cogs and `ActionError` caught by a custom prefix command (including action cooldowns) add no warning. Button and `/run` action errors log `WARNING` and reply privately.
+- Framework errors (bad arguments, command cooldowns, missing permissions) log `WARNING` and get a short reply. Validation handled inside cogs and `ActionError` caught by a custom prefix command (including action cooldowns) add no warning to `bot_logs`. Button and `/run` action errors log `WARNING` and reply privately.
 - A trigger `ActionError` sends its message and then logs `INFO`. An unexpected trigger failure logs `ERROR` without a user reply.
+- A failed sequence step also writes an application warning with the step number, action type and exception class. Step arguments are omitted.
 - Unexpected command or button failures log `ERROR` and get a generic reply. Tracebacks go to the application log.
 - Unknown and out-of-scope prefix commands are silent. Outside the allowed server or channel, slash invocations receive a private `Unknown command.` and button clicks receive a private `This isn't available here.`
 
