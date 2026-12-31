@@ -42,7 +42,7 @@ def command_row(name="sample", *, guild_id=None, roles=(), channels=(), action="
     }
 
 
-class SlashTests(unittest.IsolatedAsyncioTestCase):
+class DiscordTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = botmod.Bot()
         await self.bot._async_setup_hook()
@@ -96,6 +96,24 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         interaction._cs_followup = NS(send=AsyncMock())
         return interaction
 
+    async def prefix_context(self, content, user_id, *, in_guild=True):
+        channel = self.channel if in_guild else NS()
+        guild = self.guild if in_guild else None
+        message = NS(
+            content=content, author=NS(id=user_id, bot=False), guild=guild, channel=channel,
+            _state=self.bot._connection, attachments=[], mentions=[],
+        )
+        return await self.bot.get_context(message)
+
+    async def invoke_prefix(self, content, user_id, *, in_guild=True):
+        ctx = await self.prefix_context(content, user_id, in_guild=in_guild)
+        with patch.object(commands.Context, "send", new=AsyncMock()) as send:
+            await self.bot.invoke(ctx)
+            await asyncio.sleep(0)
+        return send
+
+
+class SlashTests(DiscordTestCase):
     async def test_slash_and_prefix_add_store_the_same_scope_and_payload(self):
         resolved = {
             "roles": {str(ROLE): role_data(ROLE)},
@@ -289,22 +307,6 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(button.followup.send.await_args.args[0], "Slow down a little.")
         self.bot.db.fetchrow.assert_awaited_once()
 
-    async def prefix_context(self, content, user_id, *, in_guild=True):
-        channel = self.channel if in_guild else NS()
-        guild = self.guild if in_guild else None
-        message = NS(
-            content=content, author=NS(id=user_id, bot=False), guild=guild, channel=channel,
-            _state=self.bot._connection, attachments=[], mentions=[],
-        )
-        return await self.bot.get_context(message)
-
-    async def invoke_prefix(self, content, user_id, *, in_guild=True):
-        ctx = await self.prefix_context(content, user_id, in_guild=in_guild)
-        with patch.object(commands.Context, "send", new=AsyncMock()) as send:
-            await self.bot.invoke(ctx)
-            await asyncio.sleep(0)
-        return send
-
     async def test_prefix_help_keeps_hybrid_categories_dropdown_and_signatures(self):
         ctx = await self.prefix_context("!help", OWNER)
         perms = discord.Permissions(embed_links=True, manage_messages=True, read_message_history=True)
@@ -398,7 +400,9 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                     message = NS(content="!ping", author=NS(id=USER, bot=False), _state=bot._connection)
                     self.assertEqual((await bot.get_context(message)).valid, prefix)
                     self.assertEqual(bot.help_command is not None, prefix)
-                    for name in ("ping", "run", "sync"):
+                    message.content = "!schedule list"
+                    self.assertEqual((await bot.get_context(message)).valid, prefix)
+                    for name in ("ping", "run", "sync", "schedule"):
                         self.assertEqual(bot.tree.get_command(name) is not None, slash, name)
                     self.assertEqual(sync.await_count, int(slash and startup_sync))
 
@@ -451,7 +455,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                         commands = bot.tree.get_commands(guild=guild)
                         self.assertEqual(
                             {cmd.name for cmd in commands},
-                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run", "sync"},
+                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run", "sync", "schedule"},
                         )
                         return commands
 
