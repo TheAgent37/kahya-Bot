@@ -9,7 +9,10 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ```
 .
 ├── bot.py                  # Bot setup, slash sync, and shared command errors
-├── schema.sql              # Database schema definitions  
+├── db.py                   # Async database backends and command saves
+├── schema.sql              # PostgreSQL schema
+├── schema_mysql.sql        # MySQL/MariaDB schema
+├── schema_sqlite.sql       # SQLite schema
 ├── actions.py              # Action types for commands/triggers
 ├── buttons.py              # Persistent embed-button item and interaction adapter
 ├── help.py                 # Embed-based help command and category dropdown
@@ -17,16 +20,32 @@ This is a Python-based Discord bot built with `discord.py` that supports dynamic
 ├── errors.py               # Custom exceptions
 ├── scope.py                # Scope and restriction handling
 ├── cogs/                   # Discord command extensions
+│   ├── __init__.py        # Package marker
 │   ├── admin.py           # Hybrid admin management commands
 │   ├── dynamic.py         # Custom commands, hybrid management, /run
 │   ├── triggers.py        # Message triggers and hybrid management
 │   └── utils.py           # Hybrid utilities
-├── tests/test_slash.py      # Offline slash dispatch, autocomplete, and sync
+├── tests/                  # Offline test scripts
+│   ├── test_offline.py    # Fake Discord objects and in-memory database
+│   ├── test_db.py         # SQLite and fake PostgreSQL/MySQL drivers
+│   ├── test_mysql.py      # MySQL SQL translation and driver tests
+│   ├── test_sqlite_e2e.py # SQLite cog and restart tests
+│   ├── test_buttons.py    # Persistent buttons and role actions
+│   ├── test_help.py       # Embed help and category dropdown
+│   └── test_slash.py      # Slash dispatch, autocomplete, and sync
+├── .github/workflows/      # CI and image publishing
+│   ├── tests.yml          # Offline tests
+│   └── docker.yml         # Docker image build and push
+├── .gitignore              # Git exclusions
+├── .dockerignore           # Docker build exclusions
 ├── Dockerfile              # Container configuration
-├── docker-compose.yml      # SQLite base compose file with /data volume; forces SQLITE_PATH=/data/kahya.db
+├── docker-compose.yml      # Defaults to SQLite; mounts /data and forces SQLITE_PATH=/data/kahya.db
 ├── docker-compose.postgres.yml  # Overlay joining the external dbnet network
 ├── docker-compose.mysql.yml     # Overlay joining the external dbnet network
 ├── .env.example            # Environment variable template
+├── AGENTS.md               # Technical reference
+├── README.md               # Setup and usage
+├── LICENSE                 # Project license
 └── requirements.txt       # Python dependencies
 ```
 
@@ -69,10 +88,10 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
 1. **dynamic_commands**
    - name: TEXT PRIMARY KEY
    - reply_text: TEXT NOT NULL
-   - action_type: TEXT DEFAULT 'reply'  
-   - required_roles: BIGINT[] DEFAULT '{}'
+   - action_type: TEXT NOT NULL DEFAULT 'reply'
+   - required_roles: BIGINT[] NOT NULL DEFAULT '{}'
    - guild_id: BIGINT (NULL = global)
-   - channel_ids: BIGINT[] DEFAULT '{}'
+   - channel_ids: BIGINT[] NOT NULL DEFAULT '{}'
 
 2. **dynamic_triggers**
    - id: BIGSERIAL PRIMARY KEY
@@ -82,22 +101,22 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - action_type: TEXT NOT NULL
    - payload: TEXT NOT NULL
    - created_by: BIGINT
-   - created_at: TIMESTAMPTZ DEFAULT now()
-   - required_roles: BIGINT[] DEFAULT '{}'
-   - channel_ids: BIGINT[] DEFAULT '{}'  
+   - created_at: TIMESTAMPTZ NOT NULL DEFAULT now()
+   - required_roles: BIGINT[] NOT NULL DEFAULT '{}'
+   - channel_ids: BIGINT[] NOT NULL DEFAULT '{}'
 
 3. **bot_logs**
    - id: BIGSERIAL PRIMARY KEY
    - level: TEXT NOT NULL
    - command: TEXT
    - user_id: BIGINT
-   - timestamp: TIMESTAMPTZ DEFAULT now()
+   - timestamp: TIMESTAMPTZ NOT NULL DEFAULT now()
    - Older rows are purged daily via `Database.purge_logs(days)` based on `LOG_RETENTION_DAYS`
 
 4. **bot_admins** 
    - user_id: BIGINT PRIMARY KEY
    - added_by: BIGINT
-   - added_at: TIMESTAMPTZ DEFAULT now()
+   - added_at: TIMESTAMPTZ NOT NULL DEFAULT now()
 
 ## Action System (actions.py)
 
@@ -165,17 +184,17 @@ Handles restrictions on where and who can use commands/triggers:
 
 ## Environment Setup
 
-### Environment Variables (.env)
+### Environment Variables (.env) and Developer Portal
 
 Required:
 - `DISCORD_TOKEN`: Discord bot token
 - Discord Developer Portal intents: Message Content and Server Members (both required; the bot requests both at startup)
 
-Database (depends on `DB_TYPE`):
+Backend-specific (depends on `DB_TYPE`):
 - `DB_TYPE`: `postgres` (code default), `sqlite`, or `mysql` (the base compose file defaults to `sqlite`)
-- PostgreSQL: `DB_HOST` (required; container name on `DB_NETWORK` in Docker), `DB_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_POOL_MAX`
+- PostgreSQL: `DB_HOST` (missing or blank fails before any connection attempt; any reachable hostname, network alias or IP address works, for example the container name on `DB_NETWORK` in Docker), `DB_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_POOL_MAX`
 - MySQL: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`, `MYSQL_POOL_MAX`
-- SQLite: `SQLITE_PATH` (defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db`; environment overrides `.env`)
+- SQLite: no host or credentials; `SQLITE_PATH` defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db` (environment overrides `.env`)
 
 Optional:
 - `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
@@ -191,7 +210,7 @@ Optional:
 - The Discord invite needs the `applications.commands` scope to publish slash commands. Re-invite with that scope if sync reports `Missing Access`.
 - Runs as non-root `botuser` account
 - Uses PostgreSQL, MySQL, or SQLite (selected by `DB_TYPE`)
-- `docker-compose.yml` is the SQLite base with a `kahya-data:/data` volume and forces `SQLITE_PATH=/data/kahya.db` (environment overrides `.env`), so the database survives rebuilds and container recreation; `docker compose down -v` deletes the volume and data. `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
+- `docker-compose.yml` defaults `DB_TYPE` to `sqlite` and forces `SQLITE_PATH=/data/kahya.db` on the `kahya-data:/data` volume (environment overrides `.env`), so SQLite data survives rebuilds and container recreation; `docker compose down -v` deletes the volume and data. `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
 
 ## Extension Points
 

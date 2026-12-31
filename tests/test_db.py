@@ -3,8 +3,8 @@
 Run from the project folder:
     python tests/test_db.py
 
-SQLite tests use a real temporary database file. The PostgreSQL wrapper is
-tested against a fake pool; no PostgreSQL server is required.
+SQLite tests use a real temporary database file. The PostgreSQL and MySQL
+wrappers use fake drivers; no database server is required.
 """
 import asyncio
 import os

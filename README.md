@@ -35,7 +35,7 @@ cogs/
   utils.py        !ping, !botinfo, !clear
 tests/
   test_offline.py    Cog tests with fake Discord objects and an in-memory fake DB
-  test_db.py         Backend tests: real SQLite file + fake PostgreSQL wrapper
+  test_db.py         Backend and ownership tests: real SQLite file + fake PostgreSQL/MySQL drivers
   test_mysql.py      MySQL backend tests with a fake aiomysql driver
   test_sqlite_e2e.py End-to-end cog tests against a real SQLite file
   test_buttons.py    giverole/embedbutton and persistent button click tests (real SQLite file)
@@ -43,7 +43,7 @@ tests/
   test_slash.py      slash invocation, autocomplete, and sync tests with mocked Discord and DB
 ```
 
-At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. Each cog restores its state from the database:
+At startup, `Bot.setup_hook()` creates the backend selected by `DB_TYPE` (`postgres`, `sqlite`, or `mysql`), applies its schema, and loads the four cogs. The bot uses `postgres` by default when run directly (the base Compose file defaults to `sqlite`). The PostgreSQL and MySQL backends make up to 10 connection attempts, 3 seconds apart (about 30 seconds), and then stop with an error. PostgreSQL fails immediately without any connection attempts if `DB_HOST` is missing or blank. Each cog restores its state from the database:
 
 - **Admin** caches the `bot_admins` table in memory.
 - **Dynamic** reads all `dynamic_commands` and registers each one as a real `discord.py` command.
@@ -265,7 +265,7 @@ Copy `.env.example` to `.env` and fill in the values:
 | `OWNER_IDS` | empty | Space- or comma-separated Discord user IDs granted owner access. When empty, defaults to the application owner or, for team-owned applications, only team admins and developers. |
 | `DB_TYPE` | `postgres` | Database backend: `postgres`, `sqlite`, or `mysql`. `postgres` is the default when the bot is run directly; the base Docker Compose file defaults to `sqlite`. |
 | `SQLITE_PATH` | `bot.db` | SQLite database file path (used when `DB_TYPE=sqlite`). Defaults to `bot.db` outside Docker; the base Docker Compose file forces `/data/kahya.db` on the `kahya-data` volume. |
-| `DB_HOST` | — (required when `DB_TYPE=postgres`) | PostgreSQL host (the container name on `DB_NETWORK` in Docker). Ignored for SQLite and MySQL. |
+| `DB_HOST` | — (required when `DB_TYPE=postgres`) | Any reachable PostgreSQL hostname, network alias or IP address (for example, the container name on `DB_NETWORK` in Docker). Ignored for SQLite and MySQL. |
 | `DB_PORT` | `5432` | PostgreSQL port (when `DB_TYPE=postgres`). |
 | `POSTGRES_USER` | `botuser` | PostgreSQL user (when `DB_TYPE=postgres`). |
 | `POSTGRES_PASSWORD` | — | PostgreSQL password (when `DB_TYPE=postgres`). |
@@ -323,7 +323,7 @@ Create the database and user beforehand; the bot creates its own tables at start
 
 ### Docker
 
-The base `docker-compose.yml` runs the bot with SQLite and a named volume for the database file. The compose file forces `SQLITE_PATH=/data/kahya.db` via `environment:`, which overrides any `SQLITE_PATH` value in `.env`. Set this in `.env`:
+The base `docker-compose.yml` selects the backend with `DB_TYPE` (default `sqlite`) and mounts a named volume for SQLite. The compose file forces `SQLITE_PATH=/data/kahya.db` via `environment:`, which overrides any `SQLITE_PATH` value in `.env`. To select SQLite explicitly, set this in `.env`:
 
 ```env
 DB_TYPE=sqlite
@@ -390,7 +390,7 @@ All three schemas define the same tables:
 - `bot_logs` — command and trigger activity: level, command/trigger name, user ID, timestamp.
 - `bot_admins` — users with admin access.
 
-Cogs only talk to the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `purge_logs`, `apply_schema`, `close`). `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
+Cogs use the small async interface in `db.py` (`execute`, `fetch`, `fetchrow`, `fetchval`, `purge_logs`, `apply_schema`, `close`) and the `save_command` helper for ownership-guarded writes. `execute` returns the affected row count on all backends. Queries are written with `$1` placeholders; SQLite translates them to `?` and MySQL translates them to `%s`, reordering arguments as needed. Supporting another database means implementing this interface in `db.py` and registering it in `create_database()`.
 
 ## Logging & errors
 
@@ -408,11 +408,12 @@ The tests do not contact Discord, PostgreSQL, or MySQL. Run them from the projec
 
 ```bash
 python tests/test_offline.py     # cogs with fake Discord objects + in-memory fake DB
-python tests/test_db.py          # backend layer: real SQLite file + fake PostgreSQL wrapper
+python tests/test_db.py          # backend layer and command ownership: SQLite + fake PostgreSQL/MySQL drivers
 python tests/test_mysql.py       # MySQL backend against a fake aiomysql driver
 python tests/test_sqlite_e2e.py  # full cog flow against a real SQLite file, incl. restart persistence
 python tests/test_buttons.py     # giverole/embedbutton + persistent button clicks (real SQLite file)
 python tests/test_help.py        # embed help command and category dropdown (fake Discord objects)
+python tests/test_slash.py       # slash dispatch, autocomplete, and sync
 ```
 
-Each prints `PASS`/`FAIL` per check and a summary; all six exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
+All seven print a summary and exit non-zero on failure. SQLite SQL and its schema are exercised against a real SQLite file; the PostgreSQL and MySQL wrappers are exercised against fake drivers, so queries against a live PostgreSQL/MySQL server are not covered by these tests.
