@@ -1,5 +1,6 @@
 """Offline coverage of Discord slash interactions with mocked network and database."""
 import asyncio
+import json
 import os
 import pathlib
 import sys
@@ -16,6 +17,7 @@ from discord.ext import commands
 with patch("dotenv.load_dotenv"):
     import bot as botmod
 
+import actions
 from errors import OutOfScope
 
 
@@ -159,6 +161,89 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interaction.followup.send.await_args.kwargs["content"], "Deleted 5 messages.")
         self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
 
+    async def create_panel(self, mode):
+        args = f"{mode} | Topics | Pick, {{username}} | news:News | verified:Verify"
+        options = [{"name": k, "type": 3, "value": v}
+                   for k, v in (("name", "topics"), ("action", "panel"), ("args", args))]
+        options.append({"name": "server_only", "type": 5, "value": True})
+        self.bot.db.fetch.return_value = [command_row("news", action="role"), command_row("verified", action="giverole")]
+        interaction = self.make_interaction("command", [{"name": "add", "type": 1, "options": options}])
+        with patch.object(self.bot, "write_log", new=AsyncMock()):
+            await self.bot.tree._call(interaction)
+            await asyncio.sleep(0)
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+        self.assertIn("saved", interaction.followup.send.await_args.kwargs["content"])
+        _, name, action, payload, roles, guild, channels = self.bot.db.execute.await_args.args
+        self.assertEqual((name, action, roles, guild, channels), ("topics", "panel", [], GUILD, []))
+        self.assertEqual(json.loads(payload)["mode"], mode)
+        return {**command_row("topics", guild_id=GUILD, action="panel"), "reply_text": payload}
+
+    async def post_panel(self, user_id=ADMIN, name="topics"):
+        options = [{"name": "name", "type": 3, "value": name}]
+        interaction = self.make_interaction("panel", [{"name": "post", "type": 1, "options": options}], user_id=user_id)
+        await self.bot.tree._call(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        reply = interaction.followup.send.await_args
+        self.assertTrue(reply.kwargs["ephemeral"])
+        self.assertEqual(reply.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        return reply.args[0]
+
+    async def test_panel_creation_and_public_post_with_private_ack(self):
+        self.assertIsNotNone(self.bot.tree.get_command("panel"))
+        self.assertIsNone(self.bot.get_command("panel"))  # legacy !panel is still free
+        for group in ("command", "trigger"):
+            params = self.bot.tree.get_command(group).get_command("add").parameters
+            choices = next(param.choices for param in params if param.name == "action")
+            self.assertEqual("panel" in {c.value for c in choices}, group == "command")
+        for mode in ("buttons", "select"):
+            row = await self.create_panel(mode)
+            self.bot.db.fetchrow.return_value = row
+            perms = discord.Permissions(send_messages=True, embed_links=True)
+            with patch.dict(actions._last_action_run, clear=True), \
+                 patch.object(discord.TextChannel, "permissions_for", return_value=perms), \
+                 patch.object(discord.TextChannel, "send", new=AsyncMock()) as public:
+                self.assertIn("posted", await self.post_panel())
+                sent = public.await_args.kwargs
+                self.assertEqual(sent["embed"].description, "Pick, tester")
+                self.assertEqual(sent["allowed_mentions"].to_dict(), {"parse": []})
+                self.assertEqual(len(sent["view"].children), 2 if mode == "buttons" else 1)
+                self.assertIn("Try again", await self.post_panel())
+                public.assert_awaited_once()
+            self.bot.db.fetchrow.return_value = None
+
+    async def test_panel_post_fails_privately_without_publishing(self):
+        self.assertIsNotNone(self.bot.tree.get_command("panel"))
+        row = await self.create_panel("select")
+        with patch.object(discord.TextChannel, "send", new=AsyncMock()) as public:
+            self.bot.db.fetchrow.return_value = row
+            self.assertIn("can't use", await self.post_panel(USER))
+            self.assertEqual(await self.post_panel(name="bad name"), "Unknown command.")
+            for invalid in (None, command_row(), {**row, "guild_id": GUILD + 1}, {**row, "channel_ids": [CHANNEL + 1]}):
+                self.bot.db.fetchrow.return_value = invalid
+                self.assertEqual(await self.post_panel(), "Unknown command.")
+            self.bot.db.fetchrow.return_value = {**row, "required_roles": [ROLE + 1]}
+            self.assertIn("role", await self.post_panel())
+            self.bot.db.fetchrow.return_value = row
+            self.assertIn("permission", await self.post_panel())
+            run = self.make_interaction("run", [{"name": "name", "type": 3, "value": "topics"}])
+            await self.bot.tree._call(run)
+            self.assertIn("/panel post", run.followup.send.await_args.args[0])
+            self.assertTrue(run.followup.send.await_args.kwargs["ephemeral"])
+            public.assert_not_awaited()
+            public.side_effect = discord.Forbidden(NS(status=403, reason="Forbidden"), "missing permission")
+            perms = discord.Permissions(send_messages=True, embed_links=True)
+            with patch.dict(actions._last_action_run, clear=True), \
+                 patch.object(discord.TextChannel, "permissions_for", return_value=perms):
+                self.assertIn("permission", await self.post_panel())
+                public.assert_awaited_once()
+
+    def test_action_help_fits_one_message_and_explains_reposting(self):
+        for slash in (True, False):
+            help_text = actions.describe_actions(slash=slash)
+            self.assertLessEqual(len(help_text), 2000)
+            for term in ("buttons", "select", "1-25", "repost", "/panel post"):
+                self.assertIn(term, help_text.lower())
+
     async def test_slash_can_create_reaction_trigger_without_a_source_message(self):
         for args, result in ((f"✅ <:party:{ROLE}>", f"✅ party:{ROLE}"),
                              ("not_an_emoji", None)):
@@ -235,6 +320,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
             command_row("test-other-channel", guild_id=GUILD, channels=[CHANNEL + 50]),
             command_row("test-other-role", guild_id=GUILD, roles=[ROLE + 50]),
             command_row("test-prefix-only", action="embedbutton"),
+            command_row("test-panel", action="panel"),
             *[command_row(f"test-visible-{i:02}") for i in range(30)],
         ]
         interaction = self.make_interaction(
@@ -398,7 +484,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                     message = NS(content="!ping", author=NS(id=USER, bot=False), _state=bot._connection)
                     self.assertEqual((await bot.get_context(message)).valid, prefix)
                     self.assertEqual(bot.help_command is not None, prefix)
-                    for name in ("ping", "run", "sync"):
+                    for name in ("ping", "run", "sync", "panel"):
                         self.assertEqual(bot.tree.get_command(name) is not None, slash, name)
                     self.assertEqual(sync.await_count, int(slash and startup_sync))
 
@@ -451,7 +537,7 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                         commands = bot.tree.get_commands(guild=guild)
                         self.assertEqual(
                             {cmd.name for cmd in commands},
-                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run", "sync"},
+                            {"ping", "botinfo", "clear", "admin", "command", "trigger", "run", "sync", "panel"},
                         )
                         return commands
 

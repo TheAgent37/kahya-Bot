@@ -658,9 +658,14 @@ ACTIONS: dict[str, Action] = {
 def describe_actions(*, slash: bool = False) -> str:
     lines = [f"`{a.usage}` - {a.description}" for a in ACTIONS.values()]
     lines.append("Placeholders: `{user}` `{username}` `{server}` `{channel}` (filled for the invoking user).")
-    lines.append("`dmusers`, `dmrole` and `embedbutton` work only in custom commands, not in triggers.")
+    lines.append("`dmusers`, `dmrole`, `embedbutton` and `panel` work only in custom commands, not in triggers.")
     lines.append(
-        "`embedbutton` targets must be `reply`, `embed`, `dm`, `random`, `role` or `giverole` commands."
+        "`embedbutton` and `panel` targets must be `reply`, `embed`, `dm`, `random`, `role` or `giverole`."
+    )
+    lines.append(
+        r"`panel`: 1-25 distinct targets; buttons (5 per row, labels 1-80) or select (pick one, labels 1-100). "
+        r"Optional title up to 256; description 1-2000. Escape pipes with `\|`. "
+        "Bot admins: post with `!topics` or `/panel post name:topics`; repost after every edit."
     )
     if slash:
         lines.append(

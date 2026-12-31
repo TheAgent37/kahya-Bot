@@ -106,11 +106,13 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
             "FROM dynamic_commands WHERE name = $1", name,
         )
 
-    async def _post_panel(self, ctx, name, row):
+    async def _post_panel(self, ctx, name, row=None):
         if not await is_admin(ctx):
             raise NotAuthorized()
         if ctx.guild is None:
             raise commands.NoPrivateMessage()
+        if row is None:
+            row = await self._load_command(name)
         if row is None or row["action_type"] != "panel" or ctx.channel is None:
             raise OutOfScope()
         _check_scope(CommandScope.from_row(row), ctx.guild, ctx.channel, ctx.author)
@@ -288,6 +290,8 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         action_type = target["action_type"]
         if not button_allowed(action_type, target["reply_text"]):
             msg = "This command is prefix-only." if slash else "This button is no longer available."
+            if slash and action_type == "panel":
+                msg = "Bot admins can publish panels with `/panel post`."
             await self._interaction_reply(interaction, msg)
             return
 
@@ -319,6 +323,26 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
         if not message.channel.sent:
             await self._interaction_reply(interaction, "Done.")
         await self.bot.write_log("INFO", log_name, user.id)
+
+    panel = app_commands.Group(name="panel", description="Publish custom panels.", guild_only=True)
+
+    @panel.command(name="post")
+    @app_commands.describe(name="Name of the panel command")
+    async def panel_post(self, interaction: discord.Interaction, name: str) -> None:
+        """Post a panel publicly in this channel (bot admins only)."""
+        await interaction.response.defer(ephemeral=True)
+        name = name.strip().lower()
+        if interaction.channel is None or not NAME_RE.fullmatch(name):
+            raise OutOfScope()
+        ctx = await self.bot.get_context(interaction)
+        try:
+            await self._post_panel(ctx, name)
+        except ActionError as exc:
+            await self._interaction_reply(interaction, str(exc))
+            await self.bot.write_log("WARNING", "panel post", interaction.user.id)
+            return
+        await self._interaction_reply(interaction, "Panel posted.")
+        await self.bot.write_log("INFO", "panel post", interaction.user.id)
 
     @app_commands.command(name="run")
     @app_commands.guild_only()
