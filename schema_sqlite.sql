@@ -37,3 +37,26 @@ CREATE TABLE IF NOT EXISTS bot_admins (
     added_by  INTEGER,
     added_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id         INTEGER NOT NULL,
+    slot             INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 20),
+    channel_id       INTEGER NOT NULL,
+    created_by       INTEGER NOT NULL,
+    action_type      TEXT NOT NULL,
+    payload          TEXT NOT NULL,
+    cadence          TEXT NOT NULL,
+    daily_minute     INTEGER,
+    offset_minutes   INTEGER NOT NULL DEFAULT 0,
+    interval_seconds INTEGER,
+    next_due         INTEGER NOT NULL,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    last_claimed     INTEGER,
+    claimed_at       INTEGER,
+    outcome          TEXT NOT NULL DEFAULT 'never run',
+    missed_count     INTEGER NOT NULL DEFAULT 0,
+    last_unknown     INTEGER,
+    UNIQUE (guild_id, slot)
+);
+CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules (enabled, next_due);

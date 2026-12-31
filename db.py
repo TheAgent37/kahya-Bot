@@ -137,6 +137,56 @@ async def save_command(
     return is_owner or affected > 0  # MySQL also reports zero for an identical owner save.
 
 
+MAX_SCHEDULES = 20
+
+
+async def add_schedule(
+    db: Database, guild_id: int, channel_id: int, created_by: int,
+    action: str, payload: str, cadence: str, daily_minute: int | None,
+    offset_minutes: int, interval_seconds: int | None, next_due: int,
+) -> int | None:
+    """Reserve one of 20 slots, including disabled rows, even across bot processes."""
+    rows = await db.fetch("SELECT slot FROM schedules WHERE guild_id = $1", guild_id)
+    taken = {row["slot"] for row in rows}
+    for slot in range(1, MAX_SCHEDULES + 1):
+        if slot in taken:
+            continue
+        schedule_id = await db.fetchval(
+            """
+            INSERT INTO schedules
+                (guild_id, slot, channel_id, created_by, action_type, payload, cadence,
+                 daily_minute, offset_minutes, interval_seconds, next_due)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (guild_id, slot) DO NOTHING RETURNING id
+            """,
+            guild_id, slot, channel_id, created_by, action, payload, cadence,
+            daily_minute, offset_minutes, interval_seconds, next_due,
+        )
+        if schedule_id:  # Another worker may have taken this slot; try the next.
+            return schedule_id
+    return None
+
+
+async def claim_schedule(db: Database, row: dict, now: int) -> int | None:
+    """Advance from the original cadence; only the winner may send this occurrence."""
+    due = row["next_due"]
+    if due > now:
+        return None
+    period = 86400 if row["cadence"] == "daily" else row["interval_seconds"]
+    missed = (now - due) // period
+    occurrence = due + missed * period
+    changed = await db.execute(
+        """
+        UPDATE schedules SET next_due = $1, last_claimed = $2, claimed_at = $3,
+            outcome = 'pending', missed_count = $4
+        WHERE guild_id = $5 AND id = $6 AND enabled = 1 AND next_due = $7
+            AND outcome <> 'pending'
+        """,
+        occurrence + period, occurrence, now, missed, row["guild_id"], row["id"], due,
+    )
+    return occurrence if changed else None
+
+
 def _rewrite_on_conflict(sql: str) -> str:
     """Translate PostgreSQL ON CONFLICT clauses to MySQL syntax."""
     match = _ON_CONFLICT_UPDATE_RE.search(sql)

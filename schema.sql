@@ -38,3 +38,26 @@ CREATE TABLE IF NOT EXISTS bot_admins (
     added_by  BIGINT,
     added_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id               BIGSERIAL PRIMARY KEY,
+    guild_id         BIGINT NOT NULL,
+    slot             INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 20),
+    channel_id       BIGINT NOT NULL,
+    created_by       BIGINT NOT NULL,
+    action_type      TEXT NOT NULL,
+    payload          TEXT NOT NULL,
+    cadence          TEXT NOT NULL,
+    daily_minute     INTEGER,
+    offset_minutes   INTEGER NOT NULL DEFAULT 0,
+    interval_seconds INTEGER,
+    next_due         BIGINT NOT NULL,
+    enabled          SMALLINT NOT NULL DEFAULT 1,
+    last_claimed     BIGINT,
+    claimed_at       BIGINT,
+    outcome          TEXT NOT NULL DEFAULT 'never run',
+    missed_count     BIGINT NOT NULL DEFAULT 0,
+    last_unknown     BIGINT,
+    UNIQUE (guild_id, slot)
+);
+CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules (enabled, next_due);

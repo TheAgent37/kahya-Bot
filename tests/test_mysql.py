@@ -11,8 +11,11 @@ import asyncio
 import json
 import os
 import pathlib
+import re
+import sqlite3
 import sys
 import warnings
+from contextlib import closing
 from dataclasses import dataclass, field
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -172,13 +175,13 @@ async def test_create_database_selects_mysql():
 
         await database.apply_schema()
         statements = [sql for sql, _ in pool.queries]
-        check("mysql schema executes four CREATE TABLE statements", len(statements) == 4, statements)
+        check("mysql schema executes five CREATE TABLE statements", len(statements) == 5, statements)
         check(
             "mysql schema creates all tables",
             all(
                 f"CREATE TABLE IF NOT EXISTS {table}" in statements[i]
                 for i, table in enumerate(
-                    ("dynamic_commands", "dynamic_triggers", "bot_logs", "bot_admins")
+                    ("dynamic_commands", "dynamic_triggers", "bot_logs", "bot_admins", "schedules")
                 )
             ),
             statements,
@@ -462,9 +465,34 @@ async def test_schema_warnings_suppressed():
         await database.apply_schema()
     check(
         "mysql apply_schema suppresses expected table-exists warnings",
-        caught == [] and len(pool.queries) == 4,
+        caught == [] and len(pool.queries) == 5,
         (len(caught), len(pool.queries)),
     )
+
+
+async def test_schedules():
+    from db import MySQLDatabase
+    from test_db import check_schedules
+
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as store:
+        class ScheduleCursor(FakeCursor):
+            async def execute(self, sql, args=()):
+                if sql.startswith("CREATE TABLE"):
+                    if "schedules (" not in sql:
+                        return
+                    sql = sql.split(" ENGINE=")[0]
+                    sql = re.sub(r"BIGINT\s+NOT NULL AUTO_INCREMENT PRIMARY KEY",
+                                 "INTEGER PRIMARY KEY AUTOINCREMENT", sql)
+                    sql = re.sub(r",\s*INDEX schedules_due_idx \(enabled, next_due\)", "", sql)
+                # Evaluate MySQL's translated placeholders and duplicate insert no-op.
+                sql = sql.split(" ON DUPLICATE KEY UPDATE")[0].replace("%s", "?")
+                cur = store.execute(sql, args)
+                self._rows = cur.fetchall()
+                self.description, self.rowcount, self.lastrowid = cur.description, cur.rowcount, cur.lastrowid
+
+        pool = FakePool()
+        pool.conn.cursor_obj = ScheduleCursor(pool)
+        await check_schedules(MySQLDatabase(pool), check)
 
 
 async def main():
@@ -473,6 +501,7 @@ async def main():
         await test_mysql_queries()
         await test_schema_splitter()
         await test_schema_warnings_suppressed()
+        await test_schedules()
     finally:
         _clean_env()
 
