@@ -143,6 +143,63 @@ class SlashTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db_call.await_args.args[1:], slash_params)
                 self.assertNotIn("server_only", ctx.command.signature)
 
+    async def test_sequence_creation_and_dispatch(self):
+        name = "ordered"
+        args = r"reply Hi {username}\; ; reply Done"
+        for group in ("command", "trigger"):
+            choices = self.bot.tree.get_command(group).get_command("add").get_parameter("action").choices
+            self.assertIn("sequence", [choice.value for choice in choices])
+        options = [
+            {"name": "name", "type": 3, "value": name},
+            {"name": "action", "type": 3, "value": "sequence"},
+            {"name": "args", "type": 3, "value": args},
+            {"name": "server_only", "type": 5, "value": True},
+        ]
+        add = self.make_interaction("command", [{"name": "add", "type": 1, "options": options}])
+        with patch.object(self.bot, "write_log", new=AsyncMock()):
+            await self.bot.tree._call(add)
+            slash = self.bot.db.execute.await_args.args[1:]
+            self.bot.db.execute.reset_mock()
+            await self.invoke_prefix(f"!command add {name} sequence --server {args}", OWNER)
+            self.assertEqual(self.bot.db.execute.await_args.args[1:], slash)
+        self.assertEqual(slash[3:], ([], GUILD, []))
+        self.assertTrue(add.followup.send.await_args.kwargs["ephemeral"])
+        self.bot.db.fetchrow.return_value = dict(command_row(name, action="sequence"), reply_text=slash[2])
+        run = self.make_interaction("run", [{"name": "name", "type": 3, "value": name}], user_id=USER)
+        await self.bot.tree._call(run)
+        replies = run.followup.send.await_args_list
+        self.assertEqual([call.args[0] for call in replies], ["Hi tester;", "Done"])
+        for call in replies:
+            self.assertTrue(call.kwargs["ephemeral"])
+            self.assertEqual(call.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        button = self.make_interaction("run", user_id=USER)
+        await self.bot.get_cog("Dynamic").handle_button(button, name, "panel")
+        self.assertEqual(button.followup.send.await_args.args[0], "Slow down a little.")
+
+    async def test_sequence_autocomplete_and_runtime_check_every_step_and_scope(self):
+        safe = '[1,[["reply","first"],["reply","second"]]]'
+        rows = [
+            dict(command_row("seq-ok", action="sequence"), reply_text=safe),
+            dict(command_row("seq-hidden", action="sequence", roles=[ROLE + 1]), reply_text=safe),
+            dict(command_row("seq-react", action="sequence"), reply_text='[1,[["reply","first"],["react","✅"]]]'),
+            dict(command_row("seq-bad", action="sequence"), reply_text='[1,[["reply","first"],["dm",null]]]'),
+        ]
+        self.bot.db.fetch.return_value = rows
+        autocomplete = self.make_interaction(
+            "run", [{"name": "name", "type": 3, "value": "seq", "focused": True}], autocomplete=True,
+        )
+        await self.bot.tree._call(autocomplete)
+        self.assertIn("reply_text", self.bot.db.fetch.await_args.args[0])
+        self.assertEqual([c.value for c in autocomplete.response.autocomplete.await_args.args[0]], ["seq-ok"])
+        for row in rows[1:]:
+            self.bot.db.fetchrow.return_value = row
+            run = self.make_interaction("run", [{"name": "name", "type": 3, "value": row["name"]}])
+            await self.bot.tree._call(run)
+            self.assertEqual(run.followup.send.await_count, 1)
+            reply = run.followup.send.await_args
+            self.assertTrue(reply.kwargs["ephemeral"])
+            self.assertIn("role" if row["required_roles"] else "prefix-only", reply.args[0])
+
     async def test_clear_deletes_only_the_requested_amount_and_replies_privately(self):
         clear = self.bot.tree.get_command("clear")
         self.assertIsNotNone(clear)

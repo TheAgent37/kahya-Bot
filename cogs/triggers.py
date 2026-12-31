@@ -12,7 +12,7 @@ import regex
 from discord import app_commands
 from discord.ext import commands
 
-from actions import ACTIONS, NO_MENTIONS, ActionError
+from actions import ACTIONS, NO_MENTIONS, ActionError, check_action, send_action_error
 from checks import admin_only, is_admin
 from scope import (
     channel_allowed,
@@ -104,6 +104,11 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
                 logger.warning("Guild %s has %d stored triggers (limit %d)", guild_id, count, MAX_PER_GUILD)
         for row in rows:
             try:
+                check_action(row["action_type"], row["payload"], trigger=True)
+            except ActionError:
+                logger.warning("Skipped trigger %s (invalid or disallowed action)", row["id"])
+                continue
+            try:
                 trig = Trigger(**dict(row), regex=_compile(row["match_type"], row["pattern"]))
             except regex.error:
                 logger.warning("Skipped trigger %s (invalid regex)", row["id"])
@@ -143,13 +148,14 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
                 self._last_fired.clear()
             self._last_fired[key] = now
 
-            action = ACTIONS.get(trig.action_type)
-            if action is None or not action.allow_in_triggers:
+            try:
+                check_action(trig.action_type, trig.payload, trigger=True)
+            except ActionError:
                 return
             try:
-                await action.run(message, trig.payload)
+                await ACTIONS[trig.action_type].run(message, trig.payload)
             except ActionError as exc:
-                await message.channel.send(str(exc), allowed_mentions=NO_MENTIONS)
+                await send_action_error(message.channel, exc)
             except Exception:
                 logger.exception("Trigger %s failed", trig.id)
                 await self.bot.write_log("ERROR", f"trigger:{trig.id}", message.author.id)
@@ -220,6 +226,7 @@ class Triggers(commands.Cog, description="Manage automatic message triggers."):
                     raise ActionError(f"This server already has {MAX_PER_GUILD} triggers.")
                 scope, args = await scope_from_args(ctx, args, role, channel, server_only)
                 payload = await action_obj.parse(ctx, args)
+                check_action(action_obj.name, payload, trigger=True)
                 trig_id = await self.bot.db.fetchval(
                     """
                     INSERT INTO dynamic_triggers

@@ -394,6 +394,15 @@ async def main():
         )
 
         # -- persistence across restart
+        await say(bot, f"!command add pair sequence --channel <#{CH_A1}> reply first ; reply second", admin, a1)
+        out = await say(bot, "!command add pair sequence reply replacement ; random only", admin, a2)
+        check("bad replacement identifies the invalid step", out and "Step 2" in out[0] and "random" in out[0], out)
+        await say(bot, "!trigger add exact paired sequence reply one ; reply two", admin, a1)
+        broken_id = await bot.db.fetchval(
+            "INSERT INTO dynamic_triggers (guild_id, match_type, pattern, action_type, payload) "
+            "VALUES ($1, 'exact', 'broken', 'sequence', $2) RETURNING id",
+            G_A, '[1,[["reply","no"],["dmusers","1|no"]]]',
+        )
         # Insert directly to simulate regexes stored before add-time validation.
         trigger_ids = {}
         for name, match_type, pattern in (
@@ -420,6 +429,13 @@ async def main():
             )
         out = await say(bot2, "!trigger list", owner, a1)
         listing = out[0] if out else ""
+        check("restart: unsafe sequence trigger skipped", f"`#{broken_id}`" not in listing, listing)
+        out = await chat(bot2, "paired", user, a1)
+        check("restart: sequence trigger works", out == ["one", "two"], out)
+        out = await say(bot2, "!pair", user, a2)
+        check("restart: rejected edit preserved sequence scope", out == [], out)
+        out = await say(bot2, "!pair", user, a1)
+        check("restart: rejected edit preserved both steps", out == ["first", "second"], out)
         check("restart: slow trigger omitted from list", f"`#{slow_id}`" not in listing, listing)
         check("restart: invalid trigger omitted from list", f"`#{invalid_id}`" not in listing, listing)
         active_ids = (1, 2, trigger_ids["valid"], trigger_ids["exact"], trigger_ids["starts"])
@@ -464,7 +480,7 @@ async def main():
         rows = await bot2.db.fetch("SELECT name FROM dynamic_commands ORDER BY name")
         check(
             "restart: rows persisted",
-            rows == [{"name": "hello"}, {"name": "vault"}],
+            rows == [{"name": "hello"}, {"name": "pair"}, {"name": "vault"}],
             rows,
         )
         await bot2.db.close()

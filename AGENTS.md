@@ -72,7 +72,7 @@ The main `Bot` class extends `discord.ext.commands.Bot` and:
    - Provides hybrid `command add`, `command remove`, `command list`, and `command actions`.
    - Shares role/channel/server checks across prefix commands, button clicks, and `/run`.
    - Registers `buttons.CommandButton` as a persistent dynamic item in `cog_load` and removes it in `cog_unload`. The button ID is `kahya:eb:<target>:<panel>`.
-   - Button clicks and `/run` defer ephemerally and run the target action as the invoker through `buttons.InteractionMessage`. Both check the target's scope and the `BUTTON_ACTIONS` whitelist. Button clicks also require the panel command to still be an `embedbutton` and check its scope before the target's. Successful runs log `button:<name>` or `run:<name>`.
+   - Button clicks and `/run` defer ephemerally and run the target action as the invoker through `buttons.InteractionMessage`. Both check the target's scope and apply `BUTTON_ACTIONS` to every step via `button_allowed`. Button clicks also require the panel command to still be an `embedbutton` and check its scope before the target's. Successful runs log `button:<name>` or `run:<name>`.
    - `/run` autocomplete queries global and current-server commands by name prefix and returns at most 25 scope- and whitelist-filtered results.
 3. **Triggers Cog**:
    - Manages auto-responses in `dynamic_triggers` table  
@@ -131,9 +131,23 @@ Actions define what happens when commands or triggers are executed:
 - **RandomAction**: Choose random option from list
 - **RoleAction**: Toggle a role for the user (with permission checks)
 - **GiveRoleAction**: Give a non-privileged role to the user and never remove it; shares role validation with `RoleAction` and re-checks dangerous permissions and assignability at run time
-- **EmbedButtonAction**: Post an embed with one persistent button that runs an allowed target command as the presser; allowed targets are `reply`, `embed`, `dm`, `random`, `role`, `giverole` (commands only)
+- **EmbedButtonAction**: Post an embed with one persistent button that runs an allowed target command as the presser; allowed targets are `reply`, `embed`, `dm`, `random`, `role`, `giverole` or sequences of these (commands only)
+- **SequenceAction**: Run 2–5 validated actions in order, sharing the caller, scope and cooldown keys. Message commands and triggers also support `react` steps.
 
 Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message. `embedbutton` also sets `allow_in_triggers = False`.
+
+### Sequence storage and execution
+
+```text
+!command add verify sequence --server giverole Verified ; dm Welcome {username} ; reply Done
+/command add name:verify action:sequence server_only:true args:giverole Verified ; dm Welcome {username} ; reply Done
+!trigger add exact ready sequence react ✅ ; reply Ready\; welcome!
+```
+
+- `scope_from_args` runs once before parsing. The remaining input is limited to 2,000 characters. Split on unescaped `;` (`\;` and `\\` are literal semicolon and backslash); preserve `|` for child parsers. Reject empty steps, nesting, command references, panels and bulk DMs.
+- Parse each child through `ACTIONS` before saving. Reactions use syntax-only validation on both creation paths. Store `[1, [["action", "canonical payload"], ...]]` as JSON in `dynamic_commands.reply_text` or `dynamic_triggers.payload` on all backends. Single-action rows are unchanged.
+- `_sequence_steps` validates the entire stored array before dispatch. `check_action` applies the caller's policy to every child. Panel creation, clicks, `/run` and autocomplete inspect the payload; `sequence` itself is never added to `BUTTON_ACTIONS`. Future event triggers must enforce their own restrictions on every step.
+- Apply the outer throttle once. Await each child's `run` with the original message or interaction adapter. Live role checks and `ACTION_COOLDOWNS` remain in the child, even for repeated steps. DM and reaction failures propagate in strict mode only. An error or cooldown stops execution and reports the step and prior completions. Log the index, action and exception class without payload text. No automatic retries or undo.
 
 ## Authorization System (checks.py)
 
@@ -172,7 +186,7 @@ Handles restrictions on where and who can use commands/triggers:
 - Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
 - Per-trigger per-channel cooldown (5 seconds); the map clears when it exceeds 2,000 entries
 - `trigger add` serializes additions per guild and stops at 50 cached triggers. `cog_load` warns once per guild with more than 50 stored rows and never truncates to the limit.
-- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`, `embedbutton`) are rejected by `!trigger add` and skipped by the message listener
+- Trigger creation, loading and dispatch check `allow_in_triggers` for each action, including sequence steps. Invalid or disallowed rows are skipped on load and kept in the database.
 - Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
 
 ### Security

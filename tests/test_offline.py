@@ -5,10 +5,12 @@ Run from the project folder (needs discord.py/asyncpg/python-dotenv installed):
 It does NOT talk to Discord or PostgreSQL, so SQL syntax and schema.sql are not exercised.
 """
 import asyncio, os, pathlib, sys, time, traceback
+import json
 import shutil
 import subprocess
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
+from unittest import TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 OWNER, ADMIN, USER, MODU, STRANGER = (900000000000000000 + i for i in (1, 2, 3, 4, 5))
@@ -313,6 +315,100 @@ def check_compose_config(root, pg_compose):
     check("sqlite base config works without DB_HOST or DB_NETWORK", result.returncode == 0, result.stderr)
     result = config("mysql", DB_TYPE="mysql", DB_NETWORK="kahya-test-network")
     check("mysql overlay config works without DB_HOST", result.returncode == 0, result.stderr)
+
+
+async def check_sequences(bot, owner, channel):
+    from actions import ACTIONS, ActionError, describe_actions
+
+    for slash in (False, True):
+        help_text = describe_actions(slash=slash)
+        check(f"sequence help fits one message (slash={slash})",
+              "sequence" in help_text and r"\;" in help_text and len(help_text) <= 2000)
+
+    user = FakeMember(9010)
+    add = "!command add steps sequence --server "
+    out, _ = await say(bot, add + r"reply a\;b ; embed Title | Body ; random X | Y ; reply {username} ; reply end", owner, channel)
+    check("five-step command saved", out and "saved" in out[0], out)
+    out, _ = await say(bot, "!steps", user, channel)
+    check("sequence preserves order, escaped semicolon, pipes and actor",
+          len(out) == 5 and out[0] == "a;b" and out[1].title == "Title" and out[1].description == "Body"
+          and out[2] in ("X", "Y") and out[3:] == [user.display_name, "end"], out)
+    out, _ = await say(bot, "!steps", user, channel)
+    check("one prefix throttle for all steps", len(out) == 1 and "Slow down" in out[0], out)
+    sequence = ACTIONS["sequence"]
+    msg = FakeMessage("!steps", user, channel)
+    ctx = await bot.get_context(msg)
+    case = TestCase()
+    limit = "reply a;reply ".ljust(2000, "z")
+    payload = await sequence.parse(ctx, limit)
+    await sequence.run(msg, payload)
+    check("2000-character input can run after JSON encoding", len(OUT[-1][1]) == 1986)
+    for args, reason in (
+        ("reply a", "2"), (";".join(["reply x"] * 6), "5"), (limit + "z", "2000"),
+        (";reply b", "Step 1"), ("reply a; ;reply b", "Step 2"), ("reply a;", "Step 2"),
+        ("reply a;random one", "Step 2"), ("reply a;embed title|", "Step 2"),
+        ("reply a;react invalid", "Step 2"),
+        *((f"reply a;{name} x", "Step 2") for name in ("sequence", "embedbutton", "dmusers", "dmrole", "!steps")),
+    ):
+        with case.assertRaisesRegex(ActionError, reason):
+            await sequence.parse(ctx, args)
+    check("count, input length, empty steps and forbidden children rejected", not msg.add_reaction.called)
+
+    before = len(OUT)
+    for bad in ("{", '[true,[["reply","a"],["reply","b"]]]', '[2,[["reply","a"],["reply","b"]]]',
+                *(json.dumps([1, [["reply", "first"], step]]) for step in (
+                    [], [[], "x"], ["reply", None], ["dm", ""], ["role", "bad"], ["react", "bad"],
+                    ["random", "only"], ["embed", "title|"], ["sequence", payload], ["dmrole", "1|x"],
+                    ["reply", "x" * 2000],
+                ))):
+        with case.assertRaises(ActionError):
+            await sequence.run(msg, bad)
+    check("malformed stored sequences do nothing", len(OUT) == before)
+
+    closed = discord.Forbidden(NS(status=403, reason="Forbidden"), "private details")
+    user.send.side_effect = closed
+    await say(bot, add + "reply first ; dm private text ; reply last", owner, channel)
+    with case.assertLogs("bot.actions", level="WARNING") as logs:
+        out, _ = await say(bot, "!steps", user, channel)
+    check("closed DMs stop after first effect and log only step metadata",
+          len(out) == 2 and out[0] == "first" and "Step 2 (dm)" in out[1] and "Step 1 completed" in out[1]
+          and "private" not in str(out + logs.output) and "dm" in str(logs.output) and "2" in str(logs.output), out)
+    user.send.side_effect = None
+    await say(bot, add + "dm first ; dm second ; reply last", owner, channel)
+    out, _ = await say(bot, "!steps", FakeMember(9011), channel)
+    check("repeated DM hits original action cooldown", len(out) == 1 and "Step 2 (dm)" in out[0]
+          and "Try again" in out[0], out)
+
+    msg.add_reaction.side_effect = closed
+    with case.assertRaisesRegex(ActionError, r"Step 1 \(react\)"):
+        await sequence.run(msg, await sequence.parse(ctx, "react ✅ ; reply never"))
+    await ACTIONS["react"].run(msg, "✅")
+    check("failed sequence reaction stops; standalone reaction still ignores failure",
+          msg.add_reaction.await_count == 2)
+
+    trigger = "!trigger add exact seqhit sequence reply first ; react ✅"
+    with patch.object(ACTIONS["react"], "allow_in_triggers", False):
+        out, _ = await say(bot, trigger, owner, channel)
+        check("trigger creation checks each child's current policy", out and "Step 2" in out[0]
+              and not any(t["pattern"] == "seqhit" for t in bot.db.trigs.values()), out)
+    await say(bot, trigger, owner, channel)
+    trig = bot.get_cog("Triggers")
+    msg = FakeMessage("seqhit", user, channel)
+    before = len(OUT)
+    with patch.object(ACTIONS["react"], "allow_in_triggers", False):
+        await trig.on_message(msg)
+    check("changed trigger policy blocks even the first step", len(OUT) == before and not msg.add_reaction.called)
+    trig._last_fired.clear()
+    await trig.on_message(msg)
+    await trig.on_message(msg)
+    check("message trigger runs reaction once per channel cooldown",
+          [c for _, c, _ in OUT[before:]] == ["first"] and msg.add_reaction.await_count == 1)
+    trig._last_fired.clear()
+    with patch.object(channel, "send", side_effect=closed):
+        await trig.on_message(msg)
+        ctx = await bot.get_context(FakeMessage("!steps", FakeMember(9012), channel))
+        await ctx.command.callback(ctx)
+    check("lost send permission stops trigger and prefix without a second failure", msg.add_reaction.await_count == 1)
 
 
 async def main():
@@ -873,6 +969,8 @@ async def main():
     m = FakeMessage("the secret word", user, a1); bot2.dispatch("message", m); await asyncio.sleep(0.05)
     check("restart: trigger role lock still enforced", m.add_reaction.await_count == 0)
     check("restart: admins reloaded", ADMIN in bot2.get_cog("Admin")._admin_ids)
+
+    await check_sequences(bot, owner, a1)
 
     # -- DB admin lifecycle
     out, _ = await say(bot, f"!admin remove <@{ADMIN}>", owner, a1)

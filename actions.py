@@ -4,6 +4,8 @@ Each action validates its arguments once when a command/trigger is created
 (`parse`) and executes against a `discord.Message` later (`run`).
 """
 import asyncio
+import json
+import logging
 import math
 import random
 import re
@@ -12,6 +14,8 @@ import time
 import discord
 import regex
 from discord.ext import commands
+
+logger = logging.getLogger("bot.actions")
 
 NO_MENTIONS = discord.AllowedMentions.none()
 MAX_TEXT = 2000
@@ -26,6 +30,7 @@ _UNICODE_REACTION_RE = regex.compile(
 )
 BUTTON_ACTION_ORDER = ("reply", "embed", "dm", "random", "role", "giverole")
 BUTTON_ACTIONS = set(BUTTON_ACTION_ORDER)
+SEQUENCE_ACTIONS = {"reply", "embed", "dm", "random", "role", "giverole", "react"}
 
 # Roles with any of these permissions can never be handed out by a custom action.
 DANGEROUS_PERMS = discord.Permissions(
@@ -84,6 +89,14 @@ async def _send(message: discord.Message, content: str | None = None, **kwargs) 
     await message.channel.send(content, allowed_mentions=NO_MENTIONS, **kwargs)
 
 
+async def send_action_error(destination, error: ActionError) -> None:
+    """A deleted or unwritable channel may also reject the failure notice."""
+    try:
+        await destination.send(str(error), allowed_mentions=NO_MENTIONS)
+    except discord.HTTPException:
+        logger.warning("Could not deliver action failure notice")
+
+
 class Action:
     name = ""
     usage = ""
@@ -111,6 +124,10 @@ class Action:
 
     async def parse(self, ctx: commands.Context, arg: str) -> str:
         """Validate raw arguments and return the payload string to store."""
+        return self.validate_text(arg)
+
+    def validate_text(self, arg: str) -> str:
+        """Validate text without contacting Discord, including on sequence load."""
         arg = arg.strip()
         if not arg:
             raise ActionError(f"Usage: `{self.usage}`")
@@ -143,8 +160,8 @@ class EmbedAction(Action):
     usage = "embed <title> | <description>"
     description = "Send an embed (title is optional)."
 
-    async def parse(self, ctx, arg):
-        arg = await super().parse(ctx, arg)
+    def validate_text(self, arg):
+        arg = super().validate_text(arg)
         title, desc = _split_embed(arg)
         if not desc:
             raise ActionError("The embed needs a description.")
@@ -167,12 +184,15 @@ class DmAction(Action):
     usage = "dm <text>"
     description = "Send the text to the user in a DM."
 
-    async def run(self, message, payload):
+    async def run(self, message, payload, *, strict=False):
         self.check_cooldown(message)
         try:
             await message.author.send(render(payload, message), allowed_mentions=NO_MENTIONS)
         except discord.HTTPException:
-            await _send(message, "I couldn't DM you. Check your privacy settings.")
+            reason = "I couldn't DM you. Check your privacy settings."
+            if strict:
+                raise ActionError(reason) from None
+            await _send(message, reason)
 
 
 def _split_bulk_args(arg: str, usage: str) -> tuple[str, str]:
@@ -330,21 +350,27 @@ class ReactAction(Action):
     usage = "react <emoji> [emoji ...]"
     description = "React to the message with up to 5 emojis."
 
-    async def parse(self, ctx, arg):
+    def _tokens(self, arg):
         tokens = arg.split()
         if not 1 <= len(tokens) <= 5:
             raise ActionError(f"Usage: `{self.usage}` (1-5 emojis)")
-        if ctx.interaction is not None:
-            # Discord's synthetic slash-command message cannot be reacted to.
-            reactions = []
-            for tok in tokens:
-                if _CUSTOM_REACTION_RE.fullmatch(tok):
-                    reactions.append(tok.strip("<>").removeprefix("a:").removeprefix(":"))
-                elif _UNICODE_REACTION_RE.fullmatch(tok):
-                    reactions.append(tok)
-                else:
-                    raise ActionError(f"I can't use `{tok}` as a reaction.")
-            return " ".join(reactions)
+        return tokens
+
+    def validate_text(self, arg):
+        reactions = []
+        for tok in self._tokens(arg):
+            if _CUSTOM_REACTION_RE.fullmatch(tok):
+                reactions.append(tok.strip("<>").removeprefix("a:").removeprefix(":"))
+            elif _UNICODE_REACTION_RE.fullmatch(tok):
+                reactions.append(tok)
+            else:
+                raise ActionError(f"I can't use `{tok}` as a reaction.")
+        return " ".join(reactions)
+
+    async def parse(self, ctx, arg, *, syntax_only=False):
+        if syntax_only or ctx.interaction is not None:
+            return self.validate_text(arg)
+        tokens = self._tokens(arg)
         for tok in tokens:  # verify each emoji actually works
             try:
                 await ctx.message.add_reaction(tok)
@@ -356,12 +382,13 @@ class ReactAction(Action):
                 pass
         return " ".join(tokens)
 
-    async def run(self, message, payload):
+    async def run(self, message, payload, *, strict=False):
         for tok in payload.split():
             try:
                 await message.add_reaction(tok)
             except discord.HTTPException:
-                pass
+                if strict:
+                    raise ActionError("I couldn't add a reaction.") from None
 
 
 class RandomAction(Action):
@@ -369,8 +396,8 @@ class RandomAction(Action):
     usage = "random <option 1> | <option 2> | ..."
     description = "Reply with one random option."
 
-    async def parse(self, ctx, arg):
-        arg = await super().parse(ctx, arg)
+    def validate_text(self, arg):
+        arg = super().validate_text(arg)
         options = [o.strip() for o in arg.split("|") if o.strip()]
         if len(options) < 2:
             raise ActionError(f"Usage: `{self.usage}` (at least 2 options)")
@@ -463,6 +490,133 @@ class GiveRoleAction(Action):
         await _send(message, f"You now have the **{role.name}** role.")
 
 
+def _split_steps(arg: str) -> list[str]:
+    """Only semicolons and backslashes need escaping; leave pipes to the child."""
+    steps = [""]
+    chars = iter(arg)
+    for char in chars:
+        if char == ";":
+            steps.append("")
+        elif char == "\\":
+            escaped = next(chars, "")
+            steps[-1] += escaped if escaped in (";", "\\") else "\\" + escaped
+        else:
+            steps[-1] += char
+    return steps
+
+
+def _sequence_steps(payload: str) -> list[tuple[Action, str]]:
+    """Decode the entire v1 array before allowing the first side effect."""
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        raise ActionError("Invalid sequence payload.") from None
+    if (not isinstance(data, list) or len(data) != 2 or type(data[0]) is not int
+            or data[0] != 1 or not isinstance(data[1], list) or not 2 <= len(data[1]) <= 5):
+        raise ActionError("Invalid sequence payload.")
+    # Count the shortest possible source, not JSON overhead. A one-character
+    # role name may have expanded into a much longer ID during creation.
+    minimum_length = len(data[1]) - 1
+    steps = []
+    for index, step in enumerate(data[1], 1):
+        error = ActionError(f"Step {index} is invalid or no longer allowed.")
+        if not isinstance(step, list) or len(step) != 2 or not all(isinstance(s, str) for s in step):
+            raise error
+        name, text = step
+        action = ACTIONS.get(name)
+        if name not in SEQUENCE_ACTIONS or action is None:
+            raise error
+        minimum_length += len(name) + 1
+        if name in ("role", "giverole"):
+            # Role existence and permissions are live checks in the child's run().
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", text) or int(text) >= 2**64:
+                raise error
+            minimum_length += 1
+        else:
+            minimum_length += len(text) + text.count(";")
+            try:
+                canonical = action.validate_text(text)
+            except ActionError:
+                raise error from None
+            if canonical != text:
+                raise error
+        if minimum_length > MAX_TEXT:
+            raise error
+        steps.append((action, text))
+    return steps
+
+
+def check_action(name: str, payload: str, *, interaction=False, trigger=False) -> None:
+    """Apply the caller's policy to every leaf, including after a stored edit."""
+    action = ACTIONS.get(name)
+    if action is None:
+        raise ActionError("Unknown action type.")
+    steps = _sequence_steps(payload) if name == "sequence" else [(action, payload)]
+    for index, (child, _) in enumerate(steps, 1):
+        if interaction and child.name not in BUTTON_ACTIONS:
+            raise ActionError(f"Step {index} can't run from an interaction.")
+        if trigger and not child.allow_in_triggers:
+            raise ActionError(f"Step {index} ({child.name}) can't be used in triggers.")
+
+
+def button_allowed(name: str, payload: str) -> bool:
+    try:
+        check_action(name, payload, interaction=True)
+    except ActionError:
+        return False
+    return True
+
+
+class SequenceAction(Action):
+    name = "sequence"
+    usage = "sequence <action> <args> ; <action> <args> ..."
+    description = "Run 2–5 steps in order (2000 characters total)."
+
+    async def parse(self, ctx, arg):
+        if len(arg) > MAX_TEXT:
+            raise ActionError(f"Sequences are limited to {MAX_TEXT} characters.")
+        parts = _split_steps(arg)
+        if not 2 <= len(parts) <= 5:
+            raise ActionError("A sequence needs 2–5 steps.")
+        steps = []
+        for index, part in enumerate(parts, 1):
+            fields = part.split(maxsplit=1)
+            if not fields:
+                raise ActionError(f"Step {index} is empty.")
+            name = fields[0].lower()
+            action = ACTIONS.get(name)
+            if name not in SEQUENCE_ACTIONS or action is None:
+                raise ActionError(f"Step {index}: this action isn't allowed in a sequence.")
+            args = fields[1].strip() if len(fields) > 1 else ""
+            try:
+                if isinstance(action, ReactAction):
+                    # Never probe a reaction while validating a multi-step edit.
+                    text = await action.parse(ctx, args, syntax_only=True)
+                else:
+                    text = await action.parse(ctx, args)
+            except ActionError as exc:
+                raise ActionError(f"Step {index} ({name}): {exc}"[:MAX_TEXT]) from None
+            steps.append([name, text])
+        return json.dumps([1, steps], ensure_ascii=False)
+
+    async def run(self, message, payload):
+        for index, (action, text) in enumerate(_sequence_steps(payload), 1):
+            try:
+                if isinstance(action, (DmAction, ReactAction)):
+                    await action.run(message, text, strict=True)
+                else:
+                    await action.run(message, text)
+            except Exception as exc:
+                logger.warning("Sequence step %d (%s) failed: %s", index, action.name, type(exc).__name__)
+                reason = str(exc) if isinstance(exc, ActionError) else "I couldn't complete this action."
+                completed = ""
+                if index == 2:
+                    completed = " Step 1 completed."
+                elif index > 2:
+                    completed = f" Steps 1–{index - 1} completed."
+                raise ActionError(f"Step {index} ({action.name}) failed: {reason}{completed}") from None
+
+
 class EmbedButtonAction(Action):
     name = "embedbutton"
     usage = "embedbutton <command> | <button label> | <title> | <description>"
@@ -482,16 +636,16 @@ class EmbedButtonAction(Action):
                 "Command names must be 1-32 characters: letters, digits, `_` or `-`."
             )
         row = await ctx.bot.db.fetchrow(
-            "SELECT action_type, guild_id FROM dynamic_commands WHERE name = $1", command
+            "SELECT action_type, reply_text, guild_id FROM dynamic_commands WHERE name = $1", command
         )
         if row is None or (
             row["guild_id"] is not None and row["guild_id"] != ctx.guild.id
         ):
             raise ActionError("I couldn't find a command with that name in this server.")
-        if row["action_type"] not in BUTTON_ACTIONS:
+        if not button_allowed(row["action_type"], row["reply_text"]):
             raise ActionError(
                 f"`embedbutton` can't run `{row['action_type']}` commands. "
-                "Allowed actions: " + ", ".join(BUTTON_ACTION_ORDER) + "."
+                "Allowed actions: " + ", ".join(BUTTON_ACTION_ORDER) + ", or a sequence of them."
             )
         if not label:
             raise ActionError("The button needs a label.")
@@ -538,6 +692,7 @@ ACTIONS: dict[str, Action] = {
         RoleAction(),
         GiveRoleAction(),
         EmbedButtonAction(),
+        SequenceAction(),
     )
 }
 
@@ -547,7 +702,13 @@ def describe_actions(*, slash: bool = False) -> str:
     lines.append("Placeholders: `{user}` `{username}` `{server}` `{channel}` (filled for the invoking user).")
     lines.append("`dmusers`, `dmrole` and `embedbutton` work only in custom commands, not in triggers.")
     lines.append(
-        "`embedbutton` targets must be `reply`, `embed`, `dm`, `random`, `role` or `giverole` commands."
+        "`embedbutton` and `/run` allow `reply`, `embed`, `dm`, `random`, `role`, `giverole` "
+        "or a sequence of those actions. Prefix and trigger sequences also allow `react`."
+    )
+    lines.append(
+        r"`sequence dm Welcome\; enjoy! ; reply Done` — use `\;` for a literal semicolon. "
+        "Keep `|` inside embeds or random choices. Put restrictions before step 1. "
+        "An error or cooldown stops the sequence; completed effects stay. No retries."
     )
     if slash:
         lines.append(
