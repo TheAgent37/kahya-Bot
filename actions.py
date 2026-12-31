@@ -4,10 +4,13 @@ Each action validates its arguments once when a command/trigger is created
 (`parse`) and executes against a `discord.Message` later (`run`).
 """
 import asyncio
+import json
 import math
 import random
 import re
+import secrets
 import time
+from dataclasses import asdict, dataclass
 
 import discord
 import regex
@@ -59,6 +62,7 @@ ACTION_COOLDOWNS: dict[str, float] = {
     "role": 10.0,
     "giverole": 10.0,
     "embedbutton": 10.0,
+    "panel": 10.0,
 }
 MAX_COOLDOWN_ENTRIES = 5000
 _last_action_run: dict[tuple[int, str, str | None], float] = {}
@@ -463,6 +467,37 @@ class GiveRoleAction(Action):
         await _send(message, f"You now have the **{role.name}** role.")
 
 
+def button_allowed(name: str, payload: str) -> bool:
+    return name in BUTTON_ACTIONS and name in ACTIONS
+
+
+def _check_button_target(row, guild_id: int, action: str) -> None:
+    if row is None or row["guild_id"] not in (None, guild_id):
+        raise ActionError("I couldn't find a command with that name in this server.")
+    if not button_allowed(row["action_type"], row["reply_text"]):
+        raise ActionError(
+            f"`{action}` can't run `{row['action_type']}` commands. "
+            "Allowed actions: " + ", ".join(BUTTON_ACTION_ORDER) + "."
+        )
+
+
+def _check_panel_embed(title: str, desc: str) -> None:
+    if len(title) > 256:
+        raise ActionError("Embed titles are limited to 256 characters.")
+    if not desc.strip():
+        raise ActionError("The embed needs a description.")
+    if len(desc) > MAX_TEXT:
+        raise ActionError(f"Text is limited to {MAX_TEXT} characters.")
+
+
+def _panel_embed(message, title: str, desc: str) -> discord.Embed:
+    return discord.Embed(
+        title=render(title, message)[:256] if title else None,
+        description=render(desc, message),
+        colour=discord.Colour.blurple(),
+    )
+
+
 class EmbedButtonAction(Action):
     name = "embedbutton"
     usage = "embedbutton <command> | <button label> | <title> | <description>"
@@ -482,27 +517,14 @@ class EmbedButtonAction(Action):
                 "Command names must be 1-32 characters: letters, digits, `_` or `-`."
             )
         row = await ctx.bot.db.fetchrow(
-            "SELECT action_type, guild_id FROM dynamic_commands WHERE name = $1", command
+            "SELECT action_type, guild_id, reply_text FROM dynamic_commands WHERE name = $1", command
         )
-        if row is None or (
-            row["guild_id"] is not None and row["guild_id"] != ctx.guild.id
-        ):
-            raise ActionError("I couldn't find a command with that name in this server.")
-        if row["action_type"] not in BUTTON_ACTIONS:
-            raise ActionError(
-                f"`embedbutton` can't run `{row['action_type']}` commands. "
-                "Allowed actions: " + ", ".join(BUTTON_ACTION_ORDER) + "."
-            )
+        _check_button_target(row, ctx.guild.id, self.name)
         if not label:
             raise ActionError("The button needs a label.")
         if len(label) > 80:
             raise ActionError("Button labels are limited to 80 characters.")
-        if len(title) > 256:
-            raise ActionError("Embed titles are limited to 256 characters.")
-        if not desc:
-            raise ActionError("The embed needs a description.")
-        if len(desc) > MAX_TEXT:
-            raise ActionError(f"Text is limited to {MAX_TEXT} characters.")
+        _check_panel_embed(title, desc)
         return f"{command}|{label}|{title}|{desc}"
 
     async def run(self, message, payload, *, panel_name: str | None = None):
@@ -513,16 +535,106 @@ class EmbedButtonAction(Action):
         if len(parts) != 4:
             raise ActionError("Invalid embedbutton payload.")
         command, label, title, desc = parts
-        embed = discord.Embed(
-            title=render(title, message)[:256] if title else None,
-            description=render(desc, message),
-            colour=discord.Colour.blurple(),
-        )
+        embed = _panel_embed(message, title, desc)
         from buttons import CommandButton
 
         view = discord.ui.View(timeout=None)
         view.add_item(CommandButton(command, panel_name, label))
         await _send(message, embed=embed, view=view)
+
+
+@dataclass
+class Panel:
+    mode: str
+    title: str
+    description: str
+    options: list[list[str]]
+    revision: str
+    version: int
+
+    def __post_init__(self):
+        if (type(self.version) is not int or self.version != 1
+                or not isinstance(self.revision, str) or not re.fullmatch("[0-9a-f]{16}", self.revision)
+                or not isinstance(self.title, str) or not isinstance(self.description, str)):
+            raise ActionError("Invalid panel payload.")
+        if self.mode not in ("buttons", "select"):
+            raise ActionError("Choose `buttons` or `select` for the panel.")
+        _check_panel_embed(self.title, self.description)
+        if not isinstance(self.options, list) or not 1 <= len(self.options) <= 25:
+            raise ActionError("A panel needs 1-25 targets.")
+        limit = 80 if self.mode == "buttons" else 100
+        seen = set()
+        for pair in self.options:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ActionError("Use `target:label` for each option.")
+            name, label = pair
+            if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+                raise ActionError("Invalid panel target name.")
+            if name in seen:
+                raise ActionError("Panel targets must be distinct.")
+            seen.add(name)
+            if not isinstance(label, str) or not label.strip() or len(label) > limit:
+                raise ActionError(f"Panel labels must be 1-{limit} characters.")
+
+    @classmethod
+    def load(cls, payload: str) -> "Panel":
+        try:
+            return cls(**json.loads(payload))
+        except (TypeError, ValueError, RecursionError):
+            raise ActionError("Invalid panel payload.") from None
+
+    def target(self, mode, revision, index) -> str:
+        if (mode != self.mode or revision != self.revision or not isinstance(index, str)
+                or not re.fullmatch(r"0|[1-9][0-9]?", index) or int(index) >= len(self.options)):
+            raise ActionError("Invalid panel choice.")
+        return self.options[int(index)][0]
+
+
+class PanelAction(Action):
+    name = "panel"
+    usage = "panel <buttons|select> | <title> | <description> | <target>:<label> | ..."
+    description = "Post buttons or a single-choice menu."
+    allow_in_triggers = False
+
+    async def parse(self, ctx, arg, *, panel_name=None):
+        if ctx.guild is None:
+            raise ActionError("Panels only work in a server.")
+        fields = [s.strip().replace(r"\|", "|") for s in re.split(r"(?<!\\)\|", arg)]
+        if len(fields) < 4:
+            raise ActionError(f"Usage: `{self.usage}`")
+        mode, title, desc, *choices = fields
+        options = []
+        for choice in choices:
+            target, _, label = choice.partition(":")
+            options.append([target.strip().lstrip("!").lower(), label.strip()])
+        panel = Panel(mode, title, desc, options, secrets.token_hex(8), version=1)
+        names = [name for name, _ in options]
+        if panel_name in names:
+            raise ActionError("A panel can't target itself.")
+        params = ", ".join(f"${i}" for i in range(1, len(names) + 1))
+        rows = await ctx.bot.db.fetch(
+            f"SELECT name, action_type, guild_id, reply_text FROM dynamic_commands WHERE name IN ({params})",
+            *names,
+        )
+        targets = {row["name"]: row for row in rows}
+        for name in names:
+            _check_button_target(targets.get(name), ctx.guild.id, self.name)
+        return json.dumps(asdict(panel), ensure_ascii=False)
+
+    async def run(self, message, payload, *, panel_name=None):
+        from buttons import panel_view
+
+        if message.guild is None or not panel_name:
+            raise ActionError("Panels need a command in a server.")
+        panel = Panel.load(payload)
+        view = panel_view(panel_name, panel)
+        self.check_cooldown(message)
+        try:
+            await _send(message, embed=_panel_embed(message, panel.title, panel.description), view=view)
+        except discord.Forbidden:
+            raise ActionError("I need permission to send messages and embed links here.") from None
+        except discord.HTTPException:
+            raise ActionError("I couldn't post that panel here.") from None
 
 
 ACTIONS: dict[str, Action] = {
@@ -538,6 +650,7 @@ ACTIONS: dict[str, Action] = {
         RoleAction(),
         GiveRoleAction(),
         EmbedButtonAction(),
+        PanelAction(),
     )
 }
 

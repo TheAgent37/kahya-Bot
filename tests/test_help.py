@@ -255,13 +255,18 @@ async def check_direct_help(bot, channel, owner, user):
     async def fetch(query):
         if query == "SELECT user_id FROM bot_admins":
             return [{"user_id": admin.id}]
-        if query == "SELECT name, guild_id, required_roles, channel_ids FROM dynamic_commands":
+        if query == "SELECT name, action_type, guild_id, required_roles, channel_ids FROM dynamic_commands":
             return [
                 {
                     "name": "scoped",
+                    "action_type": "reply",
                     "guild_id": channel.guild.id,
                     "required_roles": [123],
                     "channel_ids": [channel.id],
+                },
+                {
+                    "name": "topics", "action_type": "panel", "guild_id": channel.guild.id,
+                    "required_roles": [], "channel_ids": [],
                 },
             ]
         raise AssertionError(query)
@@ -277,6 +282,8 @@ async def check_direct_help(bot, channel, owner, user):
         return out[0][1]["embed"] if len(out) == 1 else discord.Embed()
 
     unknown = await ask("nonexistent")
+    check("panel publishing help is restricted to bot admins after loading",
+          (await ask("topics")).title == unknown.title and (await ask("topics", admin)).title == "?topics")
     admin_group = await ask("admin")
     admin_add = await ask("admin add")
     check(

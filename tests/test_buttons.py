@@ -6,6 +6,7 @@ Run from the project folder:
 Uses a real SQLite database file and fake Discord objects. It never contacts Discord.
 """
 import asyncio
+import json
 import os
 import pathlib
 import sys
@@ -75,7 +76,7 @@ class FakeChannel(discord.abc.GuildChannel):
         self.purge = AsyncMock(return_value=list(range(6)))
 
     def permissions_for(self, member):
-        return NS(manage_messages=self.can_manage, read_message_history=True)
+        return NS(manage_messages=self.can_manage, read_message_history=True, embed_links=True, send_messages=True)
 
     async def send(self, content=None, **kw):
         OUT.append((self.id, content, kw))
@@ -1475,6 +1476,152 @@ async def test_button_cooldown_per_command(bot, gA, a1, users):
     )
 
 
+async def test_panels(bot, a1, users):
+    action = actions_mod.ACTIONS.get("panel")
+    check("panel registered for commands only", action and not action.allow_in_triggers)
+    if not action:
+        return
+    owner = users["owner"]
+    ctx = NS(bot=bot, guild=a1.guild)
+    for invalid in (
+        "radio||Pick|clickrole:X", "select||Pick", "select|||clickrole:X",
+        "buttons||Pick|clickrole", "buttons||Pick|clickrole: ",
+        "select||Pick|clickrole:X|!ClickRole:Y", "buttons||Pick|bad name:X",
+        "buttons||Pick|missing:X", "select||Pick|otherserver:X", "select||Pick|panel:X",
+        "buttons||Pick|targetreact:X", "select||Pick|targetdmusers:X",
+        "buttons||Pick|clickrole:" + "x" * 81, "select||Pick|clickrole:" + "x" * 101,
+        "select|" + "x" * 257 + "|Pick|clickrole:X", "buttons||" + "x" * 2001 + "|clickrole:X",
+    ):
+        check(f"invalid panel rejected: {invalid[:40]}", await error_of(action.parse(ctx, invalid)))
+    check("panels cannot be created in DMs", await error_of(
+        action.parse(NS(guild=None), "select||Pick|clickrole:X")))
+
+    for i in range(26):
+        await bot.db.execute("INSERT INTO dynamic_commands (name, reply_text) VALUES ($1, $2)", f"opt{i}", str(i))
+    for mode, limit in (("buttons", 80), ("select", 100)):
+        args = f"{mode}|{'t' * 256}|{'d' * 2000}|" + "|".join(f"opt{i}:{'L' * limit}" for i in range(25))
+        check(f"{mode} rejects 26 targets", await error_of(action.parse(ctx, args + "|opt25:last")))
+        payload = await action.parse(ctx, args)
+        reset_timers(bot)
+        await action.run(FakeMessage("", owner, a1), payload, panel_name="p" * 32)
+        view = OUT[-1][2]["view"]
+        rows = view.to_components()
+        check(f"{mode} IDs fit Discord and stay persistent",
+              view.is_persistent() and all(len(c.custom_id) <= 100 for c in view.children))
+        if mode == "buttons":
+            check("25 buttons fill five rows in order",
+                  [len(r["components"]) for r in rows] == [5] * 5
+                  and [c.custom_id.split(":")[-1] for c in view.children] == list(map(str, range(25))))
+        else:
+            menu = view.children[0].item
+            check("one single-choice menu with 25 decimal indices",
+                  len(rows) == len(view.children) == menu.min_values == menu.max_values == 1
+                  and [o.value for o in menu.options] == list(map(str, range(25))))
+
+    ids = []
+    for name, mode in (("topics", "buttons"), ("choices", "select")):
+        reset_timers(bot)
+        args = rf"{mode} | A\|B | Pick {{username}} | clickrole:News\|alerts | dogrula:Verify: now | clickdm:DM"
+        out, _ = await say(bot, f"!command add {name} panel --server {args}", owner, a1)
+        check(f"{mode} saved", out and "saved" in out[0], out)
+        out, _ = await say(bot, f"!{name}", users["user"], a1)
+        check(f"{mode} prefix post requires admin", not out)
+        out, sent = await say(bot, f"!{name}", owner, a1)
+        kwargs = sent[0][2]
+        children = kwargs["view"].children
+        labels = ([c.item.label for c in children] if mode == "buttons"
+                  else [o.label for o in children[0].item.options])
+        check(f"{mode} escaped fields, first colon and publisher placeholders",
+              labels == ["News|alerts", "Verify: now", "DM"] and out[0].title == "A|B"
+              and out[0].description == f"Pick {owner.display_name}" and no_mentions(kwargs))
+        ids.append(children[0].custom_id)
+        reset_cooldowns(bot)
+        out, _ = await say(bot, f"!{name}", owner, a1)
+        check(f"{mode} post cooldown", out and "Try again" in out[0])
+
+    for target in ("topics", "choices"):
+        check("reject nested " + target, await error_of(action.parse(ctx, f"buttons||Pick|{target}:X")))
+    out, _ = await say(bot, "!command add clickrole panel buttons||Pick|clickrole:X", owner, a1)
+    check("cannot overwrite a target with a self-referencing panel", out and "saved" not in out[0])
+    return ids
+
+
+async def test_panel_restart(bot, a1, a2, ids):
+    import cogs.dynamic as dynamic
+
+    member = FakeMember(_id(96))
+    button, menu = ids
+    store = bot._connection._view_store._dynamic_items
+
+    async def press(custom_id, values=None, channel=a1, *, reset=True):
+        if reset:
+            reset_timers(bot)
+        interaction = FakeInteraction(bot, member, channel.guild, channel)
+        interaction.data = {"custom_id": custom_id, "values": values}
+        cls, match = next((cls, m) for pattern, cls in store.items() if (m := pattern.fullmatch(custom_id)))
+        raw = (discord.ui.Select(custom_id=custom_id) if custom_id.startswith("kahya:ps:")
+               else discord.ui.Button(custom_id=custom_id))
+        item = await cls.from_custom_id(interaction, raw, match)
+        start = len(OUT)
+        await item.callback(interaction)
+        assert deferred_first(interaction) and followups_clean(interaction) and len(OUT) == start
+        result, = followup_contents(interaction)
+        return result
+
+    check("reconstructed button toggles as presser", "now have" in await press(button)
+          and member.roles and "Removed" in await press(button) and not member.roles)
+    check("reconstructed menu grants once", "now have" in await press(menu, ["1"])
+          and "already have" in await press(menu, ["1"]) and member.roles)
+    check("selection logs target and presser", await latest_log(bot) == {
+        "level": "INFO", "command": "button:dogrula", "user_id": member.id})
+    check("menu and button share target throttle", await press(button, reset=True) == "Removed the **VIP** role."
+          and await press(menu, ["0"], reset=False) == "Slow down a little.")
+    dynamic._last_button_use.clear()
+    check("menu shares target action cooldown", (await press(menu, ["0"], reset=False)).startswith("Try again"))
+    check("DM goes only to presser", await press(menu, ["2"]) == "Done."
+          and member.dms[0][0] == f"Secret for {member.display_name}")
+    for values in (None, [], ["0", "1"], ["clickrole"], ["-1"], ["03"], ["3"], [1], "1"):
+        check(f"reject invalid selection {values}", "available" in await press(menu, values))
+    for index in ("-1", "abc", "3", "25"):
+        check("reject bad button index " + index, "available" in await press(button[:-1] + index))
+    check("wrong mode rejected", "available" in await press(button.replace(":pb:", ":ps:")[:-2], ["0"]))
+    vip = a1.guild.get_role(R_VIP)
+    with patch.object(vip, "permissions", discord.Permissions(administrator=True)):
+        check("newly dangerous role refused", "can't assign" in await press(button) and not member.roles)
+    with patch.object(vip, "assignable", False):
+        check("hierarchy rechecked", "can't assign" in await press(menu, ["1"]) and not member.roles)
+    with patch.object(member, "forbidden", True):
+        check("missing permission is private", "permission" in await press(button))
+    missing = discord.NotFound(NS(status=404, reason="Not Found"), "unknown role")
+    with patch.object(member, "add_roles", side_effect=missing):
+        check("role deleted during assignment gets a private response", "couldn't" in await press(button))
+
+    await bot.db.execute("UPDATE dynamic_commands SET required_roles=$1 WHERE name='topics'", [R_MOD])
+    await bot.db.execute("UPDATE dynamic_commands SET channel_ids=$1 WHERE name='clickrole'", [CH_A1])
+    check("fresh panel scope before target scope", "required role" in await press(button, channel=a2))
+    member.roles.append(a1.guild.get_role(R_MOD))
+    check("target scope checked too", await press(button, channel=a2) == "This isn't available here.")
+    await bot.db.execute("UPDATE dynamic_commands SET action_type='dmrole' WHERE name='clickrole'")
+    check("target no longer eligible", "available" in await press(button))
+    await bot.db.execute("DELETE FROM dynamic_commands WHERE name='clickrole'")
+    check("missing target", "available" in await press(menu, ["0"]))
+    owner = FakeMember(OWNER)
+    await say(bot, "!command add choices panel select||Pick|dogrula:First|clickdm:Second", owner, a1)
+    check("old menu cannot run reordered command", "available" in await press(menu, ["1"]) and len(member.dms) == 1)
+    payload = await bot.db.fetchval("SELECT reply_text FROM dynamic_commands WHERE name='choices'")
+    data = json.loads(payload)
+    check("versioned fresh revision", data["version"] == 1 and len(data["revision"]) == 16
+          and data["revision"] != menu.split(":")[-1])
+    current = f"kahya:ps:choices:{data['revision']}"
+    for bad in ("{", "null", json.dumps({**data, "version": 2}), json.dumps({**data, "options": ["ab"]})):
+        await bot.db.execute("UPDATE dynamic_commands SET reply_text=$1 WHERE name='choices'", bad)
+        check("malformed stored panel fails privately", "available" in await press(current, ["0"]))
+    await bot.db.execute("DELETE FROM dynamic_commands WHERE name='choices'")
+    check("deleted panel fails privately", "available" in await press(current, ["0"]))
+    await bot.remove_cog("Dynamic")
+    check("unload unregisters all persistent controls", not store)
+
+
 async def main():
     with tempfile.TemporaryDirectory() as td:
         path = pathlib.Path(td) / "bot.db"
@@ -1509,6 +1656,7 @@ async def main():
             saved_custom_id = await test_panel_scope(bot, a1, a2, thread, b1, users)
             await test_button_db_lookup_failure(bot, gA, a1, users)
             await test_button_cooldown_per_command(bot, gA, a1, users)
+            ids = await test_panels(bot, a1, users)
 
             # Simulated restart: a fresh bot/cog still resolves the same custom_id.
             bot2 = await make_bot(path)
@@ -1552,6 +1700,8 @@ async def main():
                         and followups_clean(interaction),
                         followup_contents(interaction),
                     )
+                if ids:
+                    await test_panel_restart(bot2, a1, a2, ids)
             finally:
                 await bot2.db.close()
         finally:
