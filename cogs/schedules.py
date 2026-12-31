@@ -1,17 +1,22 @@
 """Guild-local recurring channel messages."""
 import asyncio
+import logging
 import re
 from collections import defaultdict
 from time import time
+from types import SimpleNamespace
 
+import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from actions import ACTIONS, NO_MENTIONS, ActionError
 from checks import admin_only
-from db import MAX_SCHEDULES, add_schedule
+from db import MAX_SCHEDULES, add_schedule, claim_schedule
 
+logger = logging.getLogger("bot.schedules")
+PENDING_TIMEOUT = 300
 SCHEDULE_ACTIONS = ("reply", "embed", "random")
 UNITS = {"d": 86400, "h": 3600, "m": 60}
 ADD_USAGE = "<channel> <daily|every> <when> [--offset ±HH:MM] <action> <args>"
@@ -77,6 +82,126 @@ class Schedules(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._add_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._workers = asyncio.Semaphore(4)
+
+    async def cog_load(self) -> None:
+        self.scheduler.start()
+
+    async def cog_unload(self) -> None:
+        self.scheduler.cancel()
+
+    @tasks.loop(seconds=30)
+    async def scheduler(self) -> None:
+        try:
+            await self.tick()
+        except Exception:
+            logger.exception("Failed to poll schedules")
+
+    @scheduler.before_loop
+    async def wait_for_ready(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def tick(self) -> None:
+        # Only poll guilds available to this worker. Bound the parameter count
+        # for SQLite and leave unavailable guilds due for catch-up.
+        guilds = {g.id: g for g in self.bot.guilds if not getattr(g, "unavailable", False)}
+        ids = list(guilds)
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            params = ", ".join(f"${i}" for i in range(3, 3 + len(batch)))
+            now = int(time())
+            rows = await self.bot.db.fetch(
+                f"""
+                SELECT * FROM schedules WHERE enabled = 1 AND guild_id IN ({params})
+                  AND (next_due <= $1 OR (outcome = 'pending' AND claimed_at <= $2))
+                ORDER BY next_due, id
+                """,
+                now, now - PENDING_TIMEOUT, *batch,
+            )
+            await asyncio.gather(*(self._process(guilds[row["guild_id"]], row) for row in rows))
+
+    async def _process(self, guild, row: dict) -> None:
+        async with self._workers:
+            try:
+                now = int(time())
+                if row["outcome"] == "pending" and not await self._recover(row, now):
+                    return
+                occurrence = await claim_schedule(self.bot.db, row, now)
+                if occurrence is not None:
+                    await self._run_claim(guild, row, occurrence)
+            except Exception:
+                # A failed result write leaves the claim pending, never eligible for replay.
+                logger.exception("Failed to process schedule %s", row["id"])
+
+    async def _recover(self, row: dict, now: int) -> bool:
+        """Keep the advanced next_due and remember the last uncertain delivery."""
+        changed = await self.bot.db.execute(
+            """
+            UPDATE schedules SET outcome = 'delivery unknown', last_unknown = last_claimed
+            WHERE guild_id = $1 AND id = $2 AND enabled = 1 AND outcome = 'pending'
+              AND last_claimed = $3 AND claimed_at <= $4
+            """,
+            row["guild_id"], row["id"], row["last_claimed"], now - PENDING_TIMEOUT,
+        )
+        if changed:
+            logger.warning("Schedule %s occurrence %s: delivery unknown", row["id"], row["last_claimed"])
+        return bool(changed)
+
+    async def _run_claim(self, guild, row: dict, occurrence: int) -> None:
+        try:
+            await self._deliver(guild, row)
+        except ActionError as exc:
+            await self._finish(row, occurrence, str(exc), disable=True)
+        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError) as exc:
+            reason = f"HTTP {exc.status}" if isinstance(exc, discord.HTTPException) else type(exc).__name__
+            await self._finish(row, occurrence, f"temporary failure: {reason}")
+        except Exception:
+            logger.exception("Schedule %s delivery failed", row["id"])
+            await self._finish(row, occurrence, "temporary failure: internal error")
+        else:
+            await self._finish(row, occurrence, "sent")
+
+    async def _finish(self, row, occurrence, outcome, *, disable=False) -> None:
+        changed = await self.bot.db.execute(
+            """
+            UPDATE schedules SET outcome = $1, enabled = $2
+            WHERE guild_id = $3 AND id = $4 AND last_claimed = $5 AND outcome = 'pending'
+            """,
+            outcome, int(not disable), row["guild_id"], row["id"], occurrence,
+        )
+        if changed and outcome != "sent":
+            logger.warning("Schedule %s occurrence %s: %s%s", row["id"], occurrence,
+                           "disabled: " if disable else "", outcome)
+
+    async def _confirm_channel(self, guild, row):
+        """Only disable on an authoritative lookup or confirmed permission loss."""
+        try:
+            channel = await guild.fetch_channel(row["channel_id"])
+        except discord.NotFound:
+            raise ActionError("Channel deleted.") from None
+        except discord.Forbidden:
+            raise ActionError("Missing channel access.") from None
+        except discord.InvalidData:
+            raise ActionError("Invalid channel for this server.") from None
+        error = _destination_error(guild, channel, row["action_type"])
+        if error:
+            raise ActionError(error)
+        return channel
+
+    async def _deliver(self, guild, row: dict) -> None:
+        action = row["action_type"]
+        _validate_action(action, row["payload"])
+        channel = guild.get_channel(row["channel_id"])
+        if _destination_error(guild, channel, action):
+            channel = await self._confirm_channel(guild, row)
+        message = SimpleNamespace(guild=guild, channel=channel)
+        try:
+            await ACTIONS[action].run(message, row["payload"])
+        except (discord.NotFound, discord.Forbidden):
+            # If a fresh lookup still permits delivery, treat this as temporary.
+            # Never send a second time for this occurrence.
+            await self._confirm_channel(guild, row)
+            raise
 
     @commands.hybrid_group(name="schedule")
     @app_commands.guild_only()

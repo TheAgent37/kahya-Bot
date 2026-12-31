@@ -72,11 +72,13 @@ def render(text: str, message: discord.Message) -> str:
     """Fill placeholders: {user} {username} {server} {channel}."""
     guild = message.guild
     values = {
-        "user": message.author.mention,
-        "username": message.author.display_name,
         "server": guild.name if guild else "DM",
         "channel": getattr(message.channel, "mention", "DM"),
     }
+    # Scheduled messages have a guild and channel but no invoking member.
+    author = getattr(message, "author", None)
+    if author is not None:
+        values.update(user=author.mention, username=author.display_name)
     return _TOKEN_RE.sub(lambda m: values[m.group(1)], text)[:MAX_TEXT]
 
 
