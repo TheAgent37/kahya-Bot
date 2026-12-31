@@ -142,7 +142,11 @@ class Dynamic(commands.Cog, description="Manage custom commands created at runti
                 else:
                     await action.run(ctx.message, row["reply_text"])
             except ActionError as exc:
-                await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
+                try:
+                    await ctx.send(str(exc), allowed_mentions=NO_MENTIONS)
+                except discord.HTTPException:
+                    # A channel that rejected a panel may also reject the explanation.
+                    logger.info("Could not send error reply for %s in channel %s", name, ctx.channel.id)
 
         return callback
 

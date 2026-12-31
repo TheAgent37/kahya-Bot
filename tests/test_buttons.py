@@ -1543,6 +1543,11 @@ async def test_panels(bot, a1, users):
         check("reject nested " + target, await error_of(action.parse(ctx, f"buttons||Pick|{target}:X")))
     out, _ = await say(bot, "!command add clickrole panel buttons||Pick|clickrole:X", owner, a1)
     check("cannot overwrite a target with a self-referencing panel", out and "saved" not in out[0])
+    reset_timers(bot)
+    denied = discord.Forbidden(NS(status=403, reason="Forbidden"), "missing permissions")
+    with patch.object(a1, "send", side_effect=denied), patch.object(botmod.logger, "error") as logged:
+        await say(bot, "!topics", owner, a1)
+        check("no traceback if prefix channel also rejects the error message", not logged.called)
     return ids
 
 
