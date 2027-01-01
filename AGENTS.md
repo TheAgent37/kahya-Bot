@@ -1,233 +1,46 @@
-# Discord Bot - Technical Documentation
+# Kahya
 
-## Project Structure Overview
+A `discord.py` bot with runtime-defined prefix commands, message triggers and hybrid management commands.
 
-This is a Python-based Discord bot built with `discord.py` that supports dynamic command creation and automatic message response triggers. The project stores data in PostgreSQL, MySQL/MariaDB, or SQLite (selected with `DB_TYPE`).
+## Offline verification
 
-### Core Files and Directories
+From the repo root, use Python 3.12 or 3.13 (CI) and run `python -m pip install -r requirements.txt`. Match `.github/workflows/tests.yml`: compile first, then run each script in a fresh process. Avoid discovery: `test_offline.py` and `test_help.py` run on import.
 
-```
-.
-├── bot.py                  # Bot setup, slash sync, and shared command errors
-├── db.py                   # Async database backends and command saves
-├── schema.sql              # PostgreSQL schema
-├── schema_mysql.sql        # MySQL/MariaDB schema
-├── schema_sqlite.sql       # SQLite schema
-├── actions.py              # Action types for commands/triggers
-├── buttons.py              # Persistent buttons, single-choice menus and interaction adapter
-├── help.py                 # Embed-based help command and category dropdown
-├── checks.py               # Authorization and access control
-├── errors.py               # Custom exceptions
-├── scope.py                # Scope and restriction handling
-├── cogs/                   # Discord command extensions
-│   ├── __init__.py        # Package marker
-│   ├── admin.py           # Hybrid admin management commands
-│   ├── dynamic.py         # Custom commands, hybrid management, /run and /panel post
-│   ├── triggers.py        # Message triggers and hybrid management
-│   └── utils.py           # Hybrid utilities
-├── tests/                  # Offline test scripts
-│   ├── test_offline.py    # Fake Discord objects and in-memory database
-│   ├── test_db.py         # SQLite and fake PostgreSQL/MySQL drivers
-│   ├── test_mysql.py      # MySQL SQL translation and driver tests
-│   ├── test_sqlite_e2e.py # SQLite cog and restart tests
-│   ├── test_buttons.py    # Persistent buttons, menus and role actions
-│   ├── test_help.py       # Embed help and category dropdown
-│   └── test_slash.py      # Slash dispatch, autocomplete, and sync
-├── .github/workflows/      # CI and image publishing
-│   ├── tests.yml          # Offline tests
-│   └── docker.yml         # Docker image build and push
-├── .gitignore              # Git exclusions
-├── .dockerignore           # Docker build exclusions
-├── Dockerfile              # Container configuration
-├── docker-compose.yml      # Defaults to SQLite; mounts /data and forces SQLITE_PATH=/data/kahya.db
-├── docker-compose.postgres.yml  # Overlay joining the external dbnet network
-├── docker-compose.mysql.yml     # Overlay joining the external dbnet network
-├── .env.example            # Environment variable template
-├── AGENTS.md               # Technical reference
-├── README.md               # Setup and usage
-├── LICENSE                 # Project license
-└── requirements.txt       # Python dependencies
+```sh
+python -m compileall -q *.py cogs tests && (
+  status=0
+  for t in tests/test_*.py; do python "$t" || status=1; done
+  exit "$status"
+)
 ```
 
-## Core Architecture
+- Run one suite: `python tests/test_buttons.py`. Run one slash case: `python tests/test_slash.py SlashTests.test_invalid_command_mode_fails_with_a_configuration_error`.
+- Run offline without a token or database server. Use `test_sqlite_e2e.py` for real SQL and restart persistence; `test_db.py` and `test_mysql.py` use fake PostgreSQL/MySQL drivers.
+- Install Docker Compose to exercise `docker compose config` in `test_offline.py`. Static checks still run without it.
 
-### Bot Class (bot.py)
+## Commands and permissions
 
-The main `Bot` class extends `discord.ext.commands.Bot` and:
-- Initializes with Discord intents (`message_content` and `members` enabled; both are privileged, so they must also be enabled in the Developer Portal; `members` is what `dmrole` relies on)
-- Manages the database backend selected by `DB_TYPE` (PostgreSQL, MySQL, or SQLite)
-- Sets up extensions/cogs on start
-- Uses `KahyaHelp` (`help.py`) as the embed-based `!help` command with a category dropdown; runtime dynamic commands are grouped under "Custom Commands" and other cogless commands under "Other Commands". If the bot lacks Embed Links, help falls back to clipped plain text.
-- Defers hybrid interactions ephemerally before command checks or logging, and handles both prefix and app-command errors. `NotAuthorized` and `OutOfScope` are silent for prefix commands; slash invocations get an ephemeral response and a warning log.
-- Registers owner-only sync as `!sync [guild|clear]` and `/sync [mode:]` in the applicable command modes. In `prefix` mode, startup leaves Discord registrations alone; `!sync` clears global slash commands and `!sync clear` clears the current server's copies.
-- Runs a daily `bot_logs` retention task controlled by `LOG_RETENTION_DAYS` (default 30, `0` disables)
-- Implements graceful shutdown
+- Use hybrids for shared prefix/slash commands. `scope.scope_from_args` handles both prefix flags and resolved slash options. Custom commands register at runtime as prefix commands; `/run` dispatches them without a Discord sync.
+- Keep `checks.admin_only()` as one predicate: `discord.py` can reorder stacked checks. Check bot ownership or membership in `bot_admins` first, regardless of Discord Administrator permission. Keep `NotAuthorized` silent on prefix and private on slash.
+- Defer hybrid interactions privately in `Bot.get_context` before database logging and checks. Use `ctx.send` for replies: `KahyaContext` prevents expired interactions from falling back to public messages.
+- Enforce ownership atomically with `db.save_command` and guild-guarded deletes. Names are unique bot-wide; only bot owners can write global rows (`guild_id IS NULL`) or modify another guild's commands.
+- On add/remove, call `Dynamic._register` or `Dynamic._unregister` only after the write succeeds. Prefix checks use cached scope even though callbacks reload payloads.
 
-### Cog System
+## Actions and persistent controls
 
-1. **Admin Cog**: Manages bot administrators through the `bot_admins` table using hybrid `admin add`, `admin remove`, and `admin list` commands.
-2. **Dynamic Commands Cog**: 
-   - Stores commands in `dynamic_commands` table
-   - Supports multiple action types via factory pattern
-   - Provides hybrid `command add`, `command remove`, `command list`, and `command actions`.
-   - Shares role/channel/server checks across prefix commands, button clicks, and `/run`.
-   - Registers `CommandButton` (`kahya:eb:<target>:<panel>`), `PanelButton` (`kahya:pb:<panel>:<revision>:<index>`) and `PanelSelect` (`kahya:ps:<panel>:<revision>`) in `cog_load` and removes them in `cog_unload`. New IDs are checked against Discord's 100-character limit. Select values are decimal indices.
-   - `handle_panel` defers privately, checks the current panel scope and validates the saved mode, revision and one in-range index before resolving a target. Legacy buttons still require an `embedbutton` row. `_run_interaction` checks the target scope after the panel's, enforces `button_allowed` (`BUTTON_ACTIONS`) and runs as the invoker through `InteractionMessage`. Buttons and menus log `button:<name>`; `/run` logs `run:<name>`.
-   - Only bot admins in scope can publish a `panel` in a guild. The prefix command and slash-only `/panel post name:` share `_post_panel` and send a public embed to the checked channel. Slash acknowledgements are private. The slash group leaves the prefix name `panel` free.
-   - `/run` autocomplete queries global and current-server commands by name prefix and returns at most 25 scope- and whitelist-filtered results.
-3. **Triggers Cog**:
-   - Manages auto-responses in `dynamic_triggers` table  
-   - Implements message content matching with various patterns (contains, word, exact, etc.)
-   - Includes cooldown system to prevent spam
-   - Provides hybrid `trigger add`, `trigger remove`, and `trigger list`.
-4. **Utils Cog**: Hybrid `ping`, `botinfo`, and `clear`. Slash `clear` deletes only the requested messages, since there is no prefix invocation message to delete.
+- Register actions in `actions.ACTIONS`. `parse` returns the stored string; `run` must handle existing payloads. Check `describe_actions()` for hard-coded guidance.
+- Preserve bot-wide mention suppression (`allowed_mentions=NO_MENTIONS`). Use `render()` for templates: it expands placeholders, then truncates to 2,000 characters without escaping Markdown.
+- To rate-limit a new action, add it to `ACTION_COOLDOWNS` in `actions.py` and call `self.check_cooldown(message)` in `run`.
+- Set `allow_in_triggers = False` for command-only actions (`dmusers`, `dmrole`, `embedbutton`, `panel`). The default is `True`.
+- Gate `/run`, buttons and menus with `button_allowed()`. It checks both `ACTIONS` and `BUTTON_ACTIONS`; `BUTTON_ACTION_ORDER` populates the latter and orders the error message.
+- Keep `/run` and controls on `Dynamic._run_interaction`: they share throttling per user and target, run as the invoker via `InteractionMessage`, and reply privately. Recheck panel scope before target scope on clicks, and role safety at execution.
+- Preserve `buttons.py` custom IDs across restarts. Each `panel` save generates a fresh revision in `reply_text`, invalidating old posts; editing a target alone takes effect by name. Both publishing paths use `_post_panel` (admin-only, public embed, private slash acknowledgement).
+- Preserve trigger cache order: load by ID, append on add. Stop at the first in-scope match even on cooldown. Keep the regex speed probe on add and load, plus the 50 ms timeout on each search.
 
-## Database Schema (schema.sql)
+## Storage and deployment
 
-### Tables
-
-1. **dynamic_commands**
-   - name: TEXT PRIMARY KEY
-   - reply_text: TEXT NOT NULL
-   - action_type: TEXT NOT NULL DEFAULT 'reply'
-   - required_roles: BIGINT[] NOT NULL DEFAULT '{}'
-   - guild_id: BIGINT (NULL = global)
-   - channel_ids: BIGINT[] NOT NULL DEFAULT '{}'
-
-2. **dynamic_triggers**
-   - id: BIGSERIAL PRIMARY KEY
-   - guild_id: BIGINT NOT NULL
-   - match_type: TEXT NOT NULL
-   - pattern: TEXT NOT NULL
-   - action_type: TEXT NOT NULL
-   - payload: TEXT NOT NULL
-   - created_by: BIGINT
-   - created_at: TIMESTAMPTZ NOT NULL DEFAULT now()
-   - required_roles: BIGINT[] NOT NULL DEFAULT '{}'
-   - channel_ids: BIGINT[] NOT NULL DEFAULT '{}'
-
-3. **bot_logs**
-   - id: BIGSERIAL PRIMARY KEY
-   - level: TEXT NOT NULL
-   - command: TEXT
-   - user_id: BIGINT
-   - timestamp: TIMESTAMPTZ NOT NULL DEFAULT now()
-   - Older rows are purged daily via `Database.purge_logs(days)` based on `LOG_RETENTION_DAYS`
-
-4. **bot_admins** 
-   - user_id: BIGINT PRIMARY KEY
-   - added_by: BIGINT
-   - added_at: TIMESTAMPTZ NOT NULL DEFAULT now()
-
-## Action System (actions.py)
-
-Actions define what happens when commands or triggers are executed:
-
-- **ReplyAction**: Send a message to channel
-- **EmbedAction**: Create and send an embed message  
-- **DmAction**: Send a direct message to user
-- **DmUsersAction**: DM up to 25 listed users (commands only; accepts unknown IDs and rejects bots known to the guild member or global user cache at parse time; runs only in a guild, skips the invoker and bots, and counts missing cached members as failed)
-- **DmRoleAction**: DM members of a role (commands only; max 50 recipients (bots and the invoker are not counted); resolves role at parse, members at run via `guild.get_role(id).members`; replies `No one to message in that role.` when nobody is eligible)
-- **ReactAction**: Add reactions to triggering message
-- **RandomAction**: Choose random option from list
-- **RoleAction**: Toggle a role for the user (with permission checks)
-- **GiveRoleAction**: Give a non-privileged role to the user and never remove it; shares role validation with `RoleAction` and re-checks dangerous permissions and assignability at run time
-- **EmbedButtonAction**: Post an embed with one persistent button that runs an allowed target command as the presser; allowed targets are `reply`, `embed`, `dm`, `random`, `role`, `giverole` (commands only)
-
-- **PanelAction**: `panel <buttons|select> | <title> | <description> | <target>:<label> | ...`. Both creation forms accept either mode. Use `\|` for a pipe; split each option at its first colon. Title optional (max 256), description required (max 2,000), 1–25 distinct targets from the `embedbutton` whitelist. Buttons fill up to five rows of five with 1–80 character labels. One menu row accepts exactly one selection with 1–100 character labels.
-
-```text
-!command add topics panel --server buttons | Topics | Choose a role | news:News | verified:Verify
-!topics
-/command add name:picker action:panel server_only:true args:select | Topics | Choose a role | news:News | verified:Verify
-/panel post name:picker
-```
-
-`Panel` validates version 1 JSON in `dynamic_commands.reply_text` on save and load: mode, title, description, ordered target/label pairs and a fresh 16-character revision. Repost after every save; previous messages stay visible but stale controls fail privately. No per-message registry, schema change or new configuration. Both panel actions are excluded from triggers, `/run` and nesting.
-
-Bulk DM actions set `allow_in_triggers = False`, pause `BULK_DM_DELAY` (1 s) between sends, send everything with `allowed_mentions=none`, skip closed DMs as failures, and finish with `Delivered: X, failed: Y`. Placeholders are rendered from the invoking message.
-
-## Authorization System (checks.py)
-
-- `is_admin()`: Checks for the bot owner or a user ID in the bot-wide `bot_admins` table. No guild permission is required; Discord's Administrator permission grants no bot access by itself.
-- `admin_only()`: Requires bot admin access. Listed admins who fail an owner-only check get `Only the bot owner can use this command.` The separate `sync` owner check gives this reply to any non-owner.
-- Custom exceptions: `NotAuthorized`, `OutOfScope`
-
-## Scope Management (scope.py)
-
-Handles restrictions on where and who can use commands/triggers:
-
-- Role permissions
-- Channel restrictions  
-- Server-specific limitations
-- Role and channel flags accept Discord mentions, numeric IDs or quoted names (`"..."` or `“...”`), including single words. Bare names and literal `#name` are invalid:
-  - `--role "VIP"`
-  - `--channel "general"`
-  - `--server`
-- Slash add commands accept resolved `role`, `channel`, and `server_only` options and build the same `Scope`. Triggers are always bound to the current server.
-
-## Key Technical Details
-
-### Command Registration
-- Dynamic commands are registered as prefix commands at runtime from database entries. `/run` dispatches them without registering each one in the slash command tree.
-- Uses discord.py command framework with custom checks
-- Implements scope validation during command execution  
-- Non-owner bot admins may only overwrite/remove commands owned by their current server; global commands and other servers' rows require the bot owner
-- Commands added by non-owner admins are always stored with their server's `guild_id`; only the bot owner can create a global (`guild_id` NULL) command
-- A 3-second per-user, per-command throttle applies to custom prefix commands (`Slow down. Try again in …s.`) and buttons, menus or `/run` (`Slow down a little.`). `ACTION_COOLDOWNS` in `actions.py` limits `dm` to 30 s, `dmusers`/`dmrole` to 120 s and `role`/`giverole`/`embedbutton`/`panel` to 10 s per user (`Try again in Ns.`). Buttons, menus and `/run` share cooldowns per target. Prefix and slash `panel` posts share a publishing cooldown.
-- Cooldowns are best-effort, in memory, and reset on restart. At capacity the action and button maps prune stale entries and clear if still full, so some windows can end early.
-
-### Trigger Matching
-- Supports multiple pattern matching types:
-  - contains, word, exact, starts, regex
-- Content scanning limited to first 500 characters
-- Regex matching uses the third-party `regex` package with a 50 ms timeout per match; slow patterns are rejected on add
-- Per-trigger per-channel cooldown (5 seconds); the map clears when it exceeds 2,000 entries
-- `trigger add` serializes additions per guild and stops at 50 cached triggers. `cog_load` warns once per guild with more than 50 stored rows and never truncates to the limit.
-- Actions with `allow_in_triggers = False` (`dmusers`, `dmrole`, `embedbutton`, `panel`) are rejected by `!trigger add` and skipped by the message listener
-- Admins may remove their current server's triggers; only the bot owner may remove another server's triggers
-
-### Security
-- Role permission validation for sensitive actions
-- Mentions are suppressed by default bot-wide (`allowed_mentions=none`). `render()` substitutes `{user}`, `{username}`, `{server}` and `{channel}` and truncates to 2,000 characters without escaping Markdown.
-- Prevention of dangerous role assignments
-- Persistent buttons and `/run` run as the invoker with fresh scope and role checks and a strict target-action whitelist. Interaction replies, including wrong-channel button denials, are ephemeral and use `allowed_mentions=none`. A successful `dm` sends a normal DM followed by an ephemeral `Done.`
-- Rate limiting on trigger execution
-
-## Environment Setup
-
-### Environment Variables (.env) and Developer Portal
-
-Required:
-- `DISCORD_TOKEN`: Discord bot token
-- Discord Developer Portal intents: Message Content and Server Members (both required; the bot requests both at startup)
-
-Backend-specific (depends on `DB_TYPE`):
-- `DB_TYPE`: `postgres` (code default), `sqlite`, or `mysql` (the base compose file defaults to `sqlite`)
-- PostgreSQL: `DB_HOST` (missing or blank fails before any connection attempt; any reachable hostname, network alias or IP address works, for example the container name on `DB_NETWORK` in Docker), `DB_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_POOL_MAX`
-- MySQL: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`, `MYSQL_POOL_MAX`
-- SQLite: no host or credentials; `SQLITE_PATH` defaults to `bot.db` in `db.py`, but the base compose file forces `/data/kahya.db` (environment overrides `.env`)
-
-Optional:
-- `LOG_RETENTION_DAYS`: retention for `bot_logs` (default 30, `0` disables cleanup)
-- `DEV_GUILD_ID`: optional server ID; copies global commands and syncs only that server on startup.
-- `SYNC_ON_START`: defaults to `false`; `true` opts into global startup sync when `DEV_GUILD_ID` is empty.
-- `COMMAND_MODE`: `both` (default), `slash`, or `prefix`. Read at startup; `prefix` skips startup sync, and `slash` disables prefix dispatch.
-- Optional proxy settings for Discord API calls
-- `OWNER_IDS`: overrides the default owners (the Discord application owner or, for team-owned applications, only team admins and developers)
-- Command prefix configuration
-
-### Deployment
-- Containerized with Docker (Python 3.13 Alpine)
-- The Discord invite needs the `applications.commands` scope to publish slash commands. Re-invite with that scope if sync reports `Missing Access`.
-- Runs as non-root `botuser` account
-- Uses PostgreSQL, MySQL, or SQLite (selected by `DB_TYPE`)
-- `docker-compose.yml` defaults `DB_TYPE` to `sqlite` and forces `SQLITE_PATH=/data/kahya.db` on the `kahya-data:/data` volume (environment overrides `.env`), so SQLite data survives rebuilds and container recreation; `docker compose down -v` deletes the volume and data. `docker-compose.postgres.yml` and `docker-compose.mysql.yml` are overlays that join the external `dbnet` network (`DB_NETWORK`) containing an existing database container
-
-## Extension Points
-
-The bot is designed to be extensible:
-1. Add new actions by extending the Action base class
-2. Use hybrids for static commands that share prefix and slash behavior. Runtime custom commands use `/run` through the shared interaction runner.
-3. Modify flag and slash-option scope handling in `scope.py`.
-4. Update shared prefix/slash errors or slash sync in `bot.py`.
+- Keep all three `schema*.sql` files rerunnable against existing tables: `Bot.setup_hook` applies the selected schema before loading cogs. Role/channel lists use PostgreSQL arrays and SQLite/MySQL JSON; MySQL row decoding depends on `db._JSON_COLUMNS`.
+- Write cog SQL with `$1` placeholders. `db.py` reorders arguments for SQLite/MySQL and rewrites only specific `ON CONFLICT` and `RETURNING` forms for MySQL. Check `MySQLDatabase.save_guild_command` separately when changing command writes.
+- Account for `bot.py` loading `.env` at import. Direct runs default to PostgreSQL (requires `DB_HOST`); Compose defaults to SQLite and forces `/data/kahya.db`.
+- Avoid `docker compose up --build` for local edits: the supplied files use a GHCR image with `pull_policy: always` and no `build:`. Keep keys and databases out of the build context (`Dockerfile` uses `COPY . .`).
+- Treat owner `!sync` as destructive in `COMMAND_MODE=prefix`: it clears global slash registrations even though startup skips sync. With slash enabled, `DEV_GUILD_ID` takes precedence over `SYNC_ON_START`.
